@@ -1,0 +1,4 @@
+[submodule "freeink-sdk"]
+	path = freeink-sdk
+	url = https://github.com/slavetonone01-netizen/novelkite-sdk.git
+	branch = main
