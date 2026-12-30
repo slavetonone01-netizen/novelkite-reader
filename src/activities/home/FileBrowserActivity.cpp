@@ -25,6 +25,7 @@
 #include "util/BookCacheUtils.h"
 #include "util/BookmarkUtil.h"
 #include "util/ReadingStats.h"
+#include "util/ShelfActions.h"
 #include "util/StorageUse.h"
 
 namespace fui = freeink::ui;
@@ -539,6 +540,7 @@ void FileBrowserActivity::renameSelectedFile(const std::string& oldPath, const s
   sleepImageChanged(newPath.c_str());
   RECENT_BOOKS.updatePath(oldPath, newPath, oldCachePath, newCachePath);
   readingstats::moveBook(oldPath, newPath);
+  shelf_actions::moveBook(oldPath, newPath);
   if (APP_STATE.openEpubPath == oldPath) {
     APP_STATE.openEpubPath = newPath;
     if (!APP_STATE.saveToFile()) LOG_ERR("FileBrowser", "Failed to save renamed open-book path");
@@ -641,10 +643,7 @@ std::string getFileExtension(const std::string& filename) {
 
 void FileBrowserActivity::buildScreen(UiScreen& screen) {
   const auto& metrics = UITheme::getInstance().getMetrics();
-  // Content below the GUI.drawHeader band, above the button hints.
-  screen.setContentMarginFromScreen(fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
-                                                static_cast<int16_t>(metrics.buttonHintsHeight), 0});
-  screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+  screen.setContentMarginFromScreen(fullWidthContentMargin());
 
   // Full path band at the bottom: separator on top, left-truncated so the
   // deepest directory stays visible.
@@ -681,7 +680,7 @@ void FileBrowserActivity::buildScreen(UiScreen& screen) {
     return;
   }
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.rowProvider = &FileBrowserActivity::provideRow;
   props.rowProviderCtx = this;
   props.count = static_cast<uint16_t>(files.size());

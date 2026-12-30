@@ -5,6 +5,8 @@
 // photos, /sleep, moves renamed or switched ones and deletes removed ones. It
 // only touches files it saved itself, listed in /.crosspoint/photos.json. The
 // first sleep screen photo switches the default NovelKite sleep screen to Custom.
+class SleepDeadline;
+
 namespace photosync {
 
 // Whether to check on this sleep: a NovelKite account is set up, the clock is
@@ -15,8 +17,8 @@ bool refreshDue();
 // Records an attempt before the Wi-Fi join, so a failing network waits two hours.
 void noteAttempt();
 
-// Gets the list and brings the card in line, downloading for about a minute;
-// photos left over follow on later sleeps. Wi-Fi must be connected.
-void refresh();
+// Gets the list and brings the card in line, downloading for about a minute or
+// until the deadline; photos left over follow on later sleeps. Wi-Fi must be connected.
+void refresh(const SleepDeadline& deadline);
 
 }  // namespace photosync

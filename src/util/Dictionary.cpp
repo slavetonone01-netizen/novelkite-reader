@@ -675,7 +675,7 @@ bool Dictionary::readDefinition(const DictLocation& location, std::string& out, 
     return false;
   };
   if (!location.found) return fail(LookupResult::NotFound);
-  const uint32_t size = std::min(location.size, MAX_DEFINITION_BYTES);
+  const uint32_t size = std::min(location.size, entryByteLimit);
   if (size == 0) {
     LOG_ERR("DICT", "Zero-length definition entry");
     return fail(LookupResult::ReadError);
@@ -997,14 +997,15 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
 
     // Reserve from raw sizes; actual decoded sizes decide admission below.
     size_t combinedSize = 0;
+    const size_t totalLimit = entryByteLimit < MAX_DEFINITION_BYTES ? 2 * entryByteLimit : MAX_DEFINITION_BYTES;
     for (size_t i = 0; i < group.size(); i++) {
-      const size_t definitionSize = std::min<uint32_t>(group.at(i).location.size, MAX_DEFINITION_BYTES);
+      const size_t definitionSize = std::min<uint32_t>(group.at(i).location.size, entryByteLimit);
       const size_t labelSize =
           htmlDefinitions ? sizeof(kHtmlLabelOpen) - 1 + TxtToHtml::escapedHtmlSize(group.at(i).headword.get()) +
                                 sizeof(kHtmlLabelClose) - 1
                           : sizeof(kPlainSeparator) - 1 + sizeof(DICTIONARY_PLAIN_HEADWORD_MARKER) +
                                 strlen(group.at(i).headword.get()) + 1;
-      if (labelSize + definitionSize > MAX_DEFINITION_BYTES - combinedSize) continue;
+      if (labelSize + definitionSize > totalLimit - combinedSize) continue;
       combinedSize += labelSize + definitionSize;
     }
     if (ESP.getMaxAllocHeap() < combinedSize + DEFINITION_HEAP_HEADROOM_BYTES) {
@@ -1020,8 +1021,8 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
                                 sizeof(kHtmlLabelClose) - 1
                           : (definitionOut.empty() ? 0 : sizeof(kPlainSeparator) - 1) +
                                 sizeof(DICTIONARY_PLAIN_HEADWORD_MARKER) + strlen(group.at(i).headword.get()) + 1;
-      const size_t entrySize = labelSize + std::min<uint32_t>(group.at(i).location.size, MAX_DEFINITION_BYTES);
-      if (entrySize > MAX_DEFINITION_BYTES - definitionOut.size()) {
+      const size_t entrySize = labelSize + std::min<uint32_t>(group.at(i).location.size, entryByteLimit);
+      if (entrySize > totalLimit - definitionOut.size()) {
         LOG_INF("DICT", "Definition does not fit; skipping entry");
         continue;
       }

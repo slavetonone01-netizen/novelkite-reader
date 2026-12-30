@@ -45,7 +45,9 @@ void autoFlip::poll() {
   APP_STATE.autoFlipSide = side;
   APP_STATE.saveToFile();
   if (!allowed(SETTINGS.autoFlip, SETTINGS.orientation, side)) return;
-  LOG_INF("FLIP", "Orientation %u -> %u (g %.2f, %.2f)", SETTINGS.orientation, side, ax, ay);
+  // Hundredths of g as integers: float formatting would pin newlib's conversion buffers mid-heap.
+  LOG_INF("FLIP", "Orientation %u -> %u (g x100 %d, %d)", SETTINGS.orientation, side, static_cast<int>(ax * 100),
+          static_cast<int>(ay * 100));
   SETTINGS.orientation = side;
   SETTINGS.saveToFile();
 }

@@ -4,6 +4,7 @@
 #include <Epub.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
+#include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <HalDisplay.h>
@@ -16,6 +17,7 @@
 #include <HalTiltSensor.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <TrustedTime.h>
 #include <VectorFontSupport.h>
@@ -55,23 +57,33 @@
 #include "WifiCredentialStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/reader/WakeSyncActivity.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "components/UITheme.h"
+#include "components/icons/hiResIcons.h"
 #include "fontIds.h"
 #include "network/CrossPointWebServer.h"
 #include "network/OtaBootGuard.h"
 #include "network/OtaUpdater.h"
+#include "network/SleepWifi.h"
 #include "platform/UsbSerialJtagHandoff.h"
 #include "sync/SyncEngine.h"
+#include "sync/SyncRequest.h"
 #include "util/AutoFlip.h"
 #include "util/ButtonNavigator.h"
 #include "util/Calendar.h"
 #include "util/ClockFromInternet.h"
+#include "util/DictionarySync.h"
+#include "util/FontSync.h"
+#include "util/Gray16Tuning.h"
 #include "util/NightShift.h"
+#include "util/NovelKiteAccount.h"
+#include "util/PasscodeLock.h"
 #include "util/PhotoSync.h"
 #include "util/PluginEvents.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SetupCheck.h"
+#include "util/SleepDeadline.h"
 #include "util/SlideSwitch.h"
 #include "util/StorageUse.h"
 #include "util/TaskWatchdog.h"
@@ -137,6 +149,24 @@ EpdFontFamily notosans18FontFamily(18, &notosans18RegularFont, &notosans18BoldFo
 
 #endif  // OMIT_FONTS
 
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include <builtinFonts/ubuntu_12_regular_2bit.h>
+#include <builtinFonts/ubuntu_15_bold_2bit.h>
+#include <builtinFonts/ubuntu_15_regular_2bit.h>
+#include <builtinFonts/ubuntu_18_bold_2bit.h>
+#include <builtinFonts/ubuntu_18_regular_2bit.h>
+
+EpdFont smallFont(&ubuntu_12_regular_2bit);
+EpdFontFamily smallFontFamily(12, &smallFont);
+
+EpdFont ui10RegularFont(&ubuntu_15_regular_2bit);
+EpdFont ui10BoldFont(&ubuntu_15_bold_2bit);
+EpdFontFamily ui10FontFamily(15, &ui10RegularFont, &ui10BoldFont);
+
+EpdFont ui12RegularFont(&ubuntu_18_regular_2bit);
+EpdFont ui12BoldFont(&ubuntu_18_bold_2bit);
+EpdFontFamily ui12FontFamily(18, &ui12RegularFont, &ui12BoldFont);
+#else
 EpdFont smallFont(&ubuntu_8_regular);
 EpdFontFamily smallFontFamily(8, &smallFont);
 
@@ -147,6 +177,7 @@ EpdFontFamily ui10FontFamily(10, &ui10RegularFont, &ui10BoldFont);
 EpdFont ui12RegularFont(&ubuntu_12_regular);
 EpdFont ui12BoldFont(&ubuntu_12_bold);
 EpdFontFamily ui12FontFamily(12, &ui12RegularFont, &ui12BoldFont);
+#endif
 
 // Definitions for SilentRestart.h. RTC_NOINIT survives ESP.restart() but not power loss.
 RTC_NOINIT_ATTR uint32_t silentRebootMagic;
@@ -392,6 +423,9 @@ static bool loadSleepFrameBuffer() {
 
 // Set while a sleep is in progress once its WiFi join has failed.
 static bool sleepJoinFailed = false;
+// Set when Power is pressed during the book sync on the way into sleep: the
+// rest of that sleep's network work is skipped and the reader sleeps.
+static bool sleepNetworkCancelled = false;
 // Set at the end of a normal setup(); only then may a new update count as healthy.
 static bool bootCanProveHealth = false;
 
@@ -438,7 +472,6 @@ static std::vector<WifiCredential> pickSleepNetworks() {
 // never-set clock and keeps APP_STATE.wifiPasswordRejected for Home.
 // A refused password can take the router 10-30 s to report, so the routine
 // sleep join (12 s) seldom sees it; the first-start join and the Wi-Fi screen wait 30 s.
-constexpr unsigned long SLEEP_JOIN_MS = 12000;
 constexpr unsigned long FIRST_JOIN_MS = 30000;
 
 static void setPasswordRejected(const bool rejected) {
@@ -447,7 +480,8 @@ static void setPasswordRejected(const bool rejected) {
   APP_STATE.saveToFile();
 }
 
-static bool joinWifiForSleep(const bool showPopup, const unsigned long joinMs = SLEEP_JOIN_MS) {
+bool joinWifiForSleep(const bool showPopup, const unsigned long joinMs) {
+  if (sleepNetworkCancelled) return false;
   if (WiFi.status() == WL_CONNECTED) return true;
   // Plugin delivery and book sync both call this; a failed join is not repeated in the same sleep.
   if (sleepJoinFailed) return false;
@@ -490,6 +524,11 @@ static bool joinWifiForSleep(const bool showPopup, const unsigned long joinMs = 
     while (WiFi.status() != WL_CONNECTED && millis() < joinDeadline &&
            !wifi_join_reason::isPasswordRefusal(reason = wifi_join_reason::last()) &&
            !wifi_join_reason::isNetworkMissing(reason)) {
+      // A background sync's stop check (Power on the way into sleep, any button on wake).
+      if (SyncRequest::stopRequested()) {
+        LOG_INF("SLP", "WiFi join stopped");
+        return false;
+      }
       delay(100);
     }
     if (WiFi.status() == WL_CONNECTED) break;
@@ -563,9 +602,46 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
   if (joinWifiForSleep(true)) pluginevents::drain(&renderer, 4, SLEEP_DRAIN_LIMITS);
 }
 
+// Sync On Sleep, Wi-Fi join included, stops once Power is pressed again (after
+// the press that started sleep is released) or its deadline passes. The check
+// runs in the join loop and inside each sync request (connect, TLS, transfer);
+// the progress requests are checked before they start.
+constexpr unsigned long SLEEP_SYNC_BUDGET_MS = 20000;
+static unsigned long sleepSyncDeadline = 0;
+static bool sleepPowerReleased = false;
+static unsigned long sleepPowerUpSince = 0;  // 0: pressed at the last check
+
+static bool stopSleepSync() {
+  // The raw pin: requests can run for seconds between checks, too long for the debounced
+  // state. A release counts after 30 ms, so the bounce of the press that started sleep is no cancel.
+  constexpr unsigned long RELEASE_MS = 30;
+  if (!gpio.isPowerButtonPhysicallyPressed()) {
+    if (sleepPowerUpSince == 0) sleepPowerUpSince = millis() | 1;
+    if (millis() - sleepPowerUpSince >= RELEASE_MS) sleepPowerReleased = true;
+  } else {
+    sleepPowerUpSince = 0;
+    if (sleepPowerReleased && !sleepNetworkCancelled) {
+      LOG_INF("SLP", "Power pressed: sync on sleep stopped");
+      sleepNetworkCancelled = true;
+    }
+  }
+  return sleepNetworkCancelled || static_cast<long>(millis() - sleepSyncDeadline) > 0;
+}
+
+struct SleepSyncStopScope {
+  explicit SleepSyncStopScope(const unsigned long deadline) {
+    sleepPowerReleased = false;
+    sleepPowerUpSince = 0;
+    sleepSyncDeadline = deadline;
+    SyncRequest::setStopCheck(stopSleepSync);
+  }
+  ~SleepSyncStopScope() { SyncRequest::setStopCheck(nullptr); }
+};
+
 // Sync On Sleep: syncs the book the reader was showing. Runs after the sleep
 // screen is up, so the reader's memory is free and nothing is drawn afterwards.
-static void syncBookOnSleep(const bool allowNetwork) {
+// deadline (millis) bounds the join and the sync; 0 gives SLEEP_SYNC_BUDGET_MS from now.
+static void syncBookOnSleep(const bool allowNetwork, const unsigned long deadline = 0) {
   if (!syncEngine::sleepSyncPending()) return;
   if (!allowNetwork) {
     LOG_INF("SLP", "Sync on sleep skipped: network not allowed");
@@ -578,6 +654,7 @@ static void syncBookOnSleep(const bool allowNetwork) {
     return;
   }
 #endif
+  SleepSyncStopScope stopScope(deadline != 0 ? deadline : millis() + SLEEP_SYNC_BUDGET_MS);
   if (!joinWifiForSleep(false)) return;
   {
     RenderLock lock;
@@ -725,12 +802,36 @@ static void refreshCalendarOnSleep(const bool allowNetwork) {
   calendar::refresh();
 }
 
+// Photos, dictionary and fonts from the account page share this much time on
+// the way into sleep (see SleepDeadline); each also keeps its own limit.
+constexpr unsigned long SLEEP_DOWNLOAD_BUDGET_MS = 90 * 1000;
+// A job that needs a check on the server first (dictionary, fonts) is skipped
+// when less than its check's own limit is left, without recording an attempt,
+// so a few leftover seconds don't make it wait two hours.
+constexpr unsigned long SLEEP_CHECK_MIN_MS = 20 * 1000;
+
 // Photos from the account page (see photosync::refreshDue); shares the join.
-static void syncPhotosOnSleep(const bool allowNetwork) {
-  if (!allowNetwork || !photosync::refreshDue()) return;
+static void syncPhotosOnSleep(const bool allowNetwork, const SleepDeadline& deadline) {
+  if (!allowNetwork || deadline.passed() || !photosync::refreshDue()) return;
   photosync::noteAttempt();
   if (!joinWifiForSleep(false)) return;
-  photosync::refresh();
+  photosync::refresh(deadline);
+}
+
+// The dictionary chosen on the account page (see dictsync::refreshDue); shares the join.
+static void syncDictionaryOnSleep(const bool allowNetwork, const SleepDeadline& deadline) {
+  if (!allowNetwork || deadline.remainingMs() < SLEEP_CHECK_MIN_MS || !dictsync::refreshDue()) return;
+  dictsync::noteAttempt();
+  if (!joinWifiForSleep(false)) return;
+  dictsync::refresh(deadline);
+}
+
+// The fonts chosen on the account page and hyphenation files (see fontsync::refreshDue); shares the join.
+static void syncFontsOnSleep(const bool allowNetwork, const SleepDeadline& deadline) {
+  if (!allowNetwork || deadline.remainingMs() < SLEEP_CHECK_MIN_MS || !fontsync::refreshDue()) return;
+  fontsync::noteAttempt();
+  if (!joinWifiForSleep(false)) return;
+  fontsync::refresh(deadline);
 }
 
 #if FREEINK_DEVICE_PICCO
@@ -774,12 +875,67 @@ static bool holdSleepWhileUsbPowered() {
 #endif
 
 // Enter deep sleep mode
+#if FREEINK_DEVICE_PAPERS3
+// The side button cuts chip power for an instant instead of reaching a GPIO,
+// so a click while running looks like a cold boot. This flash record tells the
+// two apart: it stays non-zero unless the last session ended in a clean sleep.
+enum class RunState : uint8_t { Asleep = 0, Running = 1, Reading = 2 };
+
+RunState loadRunState() {
+  Preferences prefs;
+  if (!prefs.begin("cprun", true)) return RunState::Asleep;
+  const uint8_t raw = prefs.getUChar("state", 0);
+  prefs.end();
+  return raw <= static_cast<uint8_t>(RunState::Reading) ? static_cast<RunState>(raw) : RunState::Asleep;
+}
+
+// Returns false when the record could not be written; the next call retries.
+bool noteRunState(const RunState state) {
+  static uint8_t stored = 0xFF;
+  if (stored == static_cast<uint8_t>(state)) return true;
+  Preferences prefs;
+  if (!prefs.begin("cprun", false)) return false;
+  const bool written = prefs.putUChar("state", static_cast<uint8_t>(state)) != 0;
+  prefs.end();
+  if (written) stored = static_cast<uint8_t>(state);
+  return written;
+}
+
+// Quick Resume and the transparent sleep screens draw over the page on screen.
+// A click cuts power and loses the framebuffer, so paint the page again first.
+// Outside a book the last screen is not recorded; Home stands in for it.
+void repaintForClickSleep() {
+  if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME &&
+      SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM &&
+      SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
+    return;
+  }
+  if (APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty()) {
+    // Cleared in RAM only while the reader opens, so another power cut or a
+    // failed paint does not forget the book. The panel shows this page: refresh fast.
+    const auto path = std::exchange(APP_STATE.openEpubPath, {});
+    activityManager.goToReader(path, true);
+    activityManager.requestUpdateAndWait();
+    APP_STATE.openEpubPath = path;
+  } else {
+    activityManager.goHome();
+    activityManager.requestUpdateAndWait();
+    activityManager.requestUpdateAndWait();  // the first paint can leave the cover-loading popup up
+  }
+}
+#endif
+
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
   // Reaching a clean sleep from a normal start proves a new update works (each
   // wake is a fresh start).
   if (bootCanProveHealth) otaguard::markHealthy();
-  APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
+#if FREEINK_DEVICE_PAPERS3
+  noteRunState(RunState::Asleep);
+#endif
+  passcode::forgetSession();  // a wake must ask for the passcode
+  // Asleep from the passcode screen: the next unlock still goes back to the book.
+  if (!passcode::locked()) APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
 
   // Light off first: plugin delivery and Sync On Sleep below can hold the device
   // awake for a long time. SETTINGS.frontlightOn keeps the preference for wake.
@@ -794,6 +950,7 @@ void enterDeepSleep(bool fromTimeout = false) {
   const bool bluetoothStopped = bleturner::beforeSleep(2000);
   if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
   sleepJoinFailed = false;
+  sleepNetworkCancelled = false;
   deliverSleepPluginEvents(bluetoothStopped);
 
   const bool isQuickResumeSleep =
@@ -811,9 +968,9 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   APP_STATE.saveToFile();
 
-  activityManager.goToSleep(fromTimeout);
+  const bool canSaveSleepFrame = activityManager.goToSleep(fromTimeout);
 
-  if (isQuickResumeSleep) {
+  if (canSaveSleepFrame && isQuickResumeSleep) {
     saveSleepFrameBuffer();
   } else if (Storage.exists(SLEEP_FRAME_FILE)) {
     // A stale Quick Resume frame must not replace the selected sleep screen during wake.
@@ -821,11 +978,16 @@ void enterDeepSleep(bool fromTimeout = false) {
   }
 
   syncBookOnSleep(bluetoothStopped);
-  checkForUpdateOnSleep(bluetoothStopped);
-  syncClockOnSleep(bluetoothStopped);
-  refreshWeatherOnSleep(bluetoothStopped);
-  refreshCalendarOnSleep(bluetoothStopped);
-  syncPhotosOnSleep(bluetoothStopped);
+  // Power during the book sync means sleep now; the jobs below would also count it as a failed attempt.
+  const bool allowLaterNetwork = bluetoothStopped && !sleepNetworkCancelled;
+  checkForUpdateOnSleep(allowLaterNetwork);
+  syncClockOnSleep(allowLaterNetwork);
+  refreshWeatherOnSleep(allowLaterNetwork);
+  refreshCalendarOnSleep(allowLaterNetwork);
+  const SleepDeadline downloadDeadline(SLEEP_DOWNLOAD_BUDGET_MS);
+  syncPhotosOnSleep(allowLaterNetwork, downloadDeadline);
+  syncDictionaryOnSleep(allowLaterNetwork, downloadDeadline);
+  syncFontsOnSleep(allowLaterNetwork, downloadDeadline);
 
   // Tear down WiFi so the modem power domain isn't held alive across deep sleep.
   // Wake from deep sleep is effectively a chip reset, so no state needs to survive.
@@ -886,6 +1048,9 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.insertFont(NOTOSANS_16_FONT_ID, notosans16FontFamily);
   renderer.insertFont(NOTOSANS_18_FONT_ID, notosans18FontFamily);
 #endif  // OMIT_FONTS
+#if CROSSPOINT_HIRES_UI_ICONS
+  renderer.setHiResIcons(kHiResIcons, sizeof(kHiResIcons) / sizeof(kHiResIcons[0]));
+#endif
   renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
   renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
   renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
@@ -897,6 +1062,17 @@ void setupDisplayAndFonts(bool seamless = false) {
 
 void setup() {
   BoardConfig::holdPowerRails();
+  passcode::captureRestart();  // NovelKite: before anything below can restart the chip
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  // A deep-sleep wake is the power-off fallback (the Plus's only deep sleep),
+  // woken by the expander's INT, which any key or the accelerometer can pull.
+  // Unless the power key is held, sleep again now: before the rest of setup, so
+  // a short press is still down, and without repeating the power-off pulses.
+  if (BoardConfig::isMetalioEInk4Plus() && esp_reset_reason() == ESP_RST_DEEPSLEEP &&
+      !freeink::metalioplus::powerKeyHeld()) {
+    powerManager.sleepOnExpanderKey();
+  }
+#endif
 
 #ifdef ENABLE_SERIAL_LOG
 #ifdef CROSSPOINT_WAIT_FOR_USB_SERIAL
@@ -943,6 +1119,21 @@ void setup() {
     WiFi.onEvent(applyTxCap, ARDUINO_EVENT_WIFI_STA_START);
     WiFi.onEvent(applyTxCap, ARDUINO_EVENT_WIFI_AP_START);
   }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  // The AP dropped the S31 for missing ACKs (802.11 reason 34) seconds after
+  // joining and NTP replies went missing. Alongside the profile's 15 dBm TX cap:
+  // no modem sleep from station start (the web server only turns it off once it
+  // starts, after the NTP wait) and 802.11b/g/n only (the S31's 11ax runs on a
+  // pre-release driver). Set before the station connects.
+  WiFi.onEvent(
+      [](arduino_event_id_t, arduino_event_info_t) {
+        esp_err_t err = esp_wifi_set_ps(WIFI_PS_NONE);
+        if (err != ESP_OK) LOG_ERR("WIFI", "Disabling power save failed: %d", err);
+        err = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+        if (err != ESP_OK) LOG_ERR("WIFI", "Limiting to 802.11b/g/n failed: %d", err);
+      },
+      ARDUINO_EVENT_WIFI_STA_START);
+#endif
 
   const auto wakeupReason = gpio.getWakeupReason();
   // Sample the wake hold now — a click wake is released within milliseconds of
@@ -969,6 +1160,9 @@ void setup() {
 #else
   LOG_INF("MAIN", "Device: %s", BoardConfig::ACTIVE.name);
 #endif
+
+  // From NVS, before the card: a card that fails to start must not open the lock.
+  passcode::load();
 
   // SD Card Initialization
   // We need 6 open files concurrently when parsing a new chapter
@@ -999,6 +1193,7 @@ void setup() {
   }
   const bool setupJustRan = setup_check::verify();
   if (setupJustRan) clockFailures = sleepsSinceClockTry = 0;  // new Wi-Fi details: try again
+  passcode::applyReset(setupJustRan);
   SETTINGS.loadFromFile();
   // Push the saved timezone's POSIX rule into the clock (migrating the legacy
   // UTC-offset setting on first boot after the update).
@@ -1007,6 +1202,7 @@ void setup() {
   I18N.setLanguage(static_cast<Language>(SETTINGS.language));
   KOREADER_STORE.loadFromFile();
   OPDS_STORE.loadFromFile();
+  novelkite::setUpReadingSync();
   OPDS_TOKENS.loadFromFile();
   LCP_PASSPHRASES.loadFromFile();
   UITheme::getInstance().reload();
@@ -1046,10 +1242,11 @@ void setup() {
       // Most devices return to sleep after a USB-powered cold boot.
       LOG_DBG("MAIN", "Wakeup reason: After USB Power");
 #if FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_X4CLASSIC || FREEINK_DEVICE_PAPERMONO || FREEINK_DEVICE_EEGO_A4 || \
-    FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_PICCO || FREEINK_DEVICE_WS397
+    FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_PICCO || FREEINK_DEVICE_WS397 || FREEINK_DEVICE_PAPERS3
       // X4 Pro must stay awake so USB Serial/JTAG remains available after leaving
-      // USB Drive and reconnecting the cable. Paper Mono has no armable GPIO wake
-      // (its button is behind the PMIC). Metalio also needs native USB available
+      // USB Drive and reconnecting the cable. Paper Mono and PaperS3 have no
+      // armable GPIO wake (the button is behind the PMIC or power latch).
+      // Metalio also needs native USB available
       // after a USB-powered boot, as does the Picco. EEGO A4's post-flash reset reads as
       // POWERON (native-USB), so a flash would otherwise be misclassified as a
       // USB-power cold boot and sleep. The Waveshare 3.97 reads the same way (its
@@ -1121,6 +1318,28 @@ void setup() {
     APP_STATE.showBootScreen = true;
     APP_STATE.saveToFile();
   }
+#if FREEINK_DEVICE_PAPERS3
+  // A power-on that follows a running session is a button click: show the
+  // sleep screen and power off, since the button cannot be read while running.
+  // Power lost mid-session reads the same and costs one extra click. The record
+  // is cleared first: if that write fails, boot normally instead of sleeping on
+  // every power-on.
+  if (const RunState lastRun = loadRunState(); lastRun != RunState::Asleep && esp_reset_reason() == ESP_RST_POWERON &&
+                                               !recoveryFirmwareMode && noteRunState(RunState::Asleep)) {
+    LOG_INF("MAIN", "Power button clicked while running, sleeping");
+    APP_STATE.lastSleepFromReader = lastRun == RunState::Reading;
+    // The power cut skipped the reader's exit, which clears this load guard.
+    // A saved path means the book did open.
+    if (APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty()) APP_STATE.readerActivityLoadCount = 0;
+    APP_STATE.saveToFile();
+    repaintForClickSleep();
+    bleturner::beforeSleep(2000);
+    activityManager.goToSleep(false);
+    display.deepSleep();
+    Storage.prepareForDeepSleep();
+    powerManager.startDeepSleep(gpio);
+  }
+#endif
 
   switch (resume) {
     case BootResume::Silent:
@@ -1134,6 +1353,12 @@ void setup() {
           // the baseline for the first reader paint without refreshing the panel.
           renderer.cleanupGrayscaleWithFrameBuffer();
           allowFastInitialReaderRefresh = true;
+        } else {
+          // The sleep image is still on the glass; drivers that track the
+          // glass draw the first frame from it instead of from white. Quick
+          // Resume leaves it in night polarity.
+          display.setInverted(SETTINGS.screenInverted != 0);
+          display.setGlassFrame(display.getFrameBuffer());
         }
       } else {
         // With the fading fix the X3 wake refresh is not promoted to HALF, and
@@ -1161,44 +1386,68 @@ void setup() {
 
   const bool isSharedBackPower = (BoardConfig::ACTIVE.input.back == BoardConfig::ACTIVE.input.power &&
                                   BoardConfig::ACTIVE.input.back != BoardConfig::PIN_UNASSIGNED);
-  if (recoveryFirmwareMode) {
-    // Skip normal home/reader routing: jump straight into the SD firmware picker.
-    activityManager.replaceActivity(
-        std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInputManager, /*recoveryMode=*/true));
-  } else if (rebootedFromPanic) {
-    // If we rebooted from a panic, go to crash report screen to show the panic info
-    activityManager.goToCrashReport();
-  } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_READER &&
-             !APP_STATE.openEpubPath.empty()) {
-    activityManager.goToReader(APP_STATE.openEpubPath);
-  } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_JOIN_NETWORK) {
-    // Rebooted on the way *into* File Transfer > Join Network for a fresh heap;
-    // resume that flow directly instead of landing on home.
-    activityManager.goToJoinNetwork();
-  } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_LIBRARY) {
-    // "Go to Library" after a Get Books download.
-    activityManager.goToLibrary();
-  } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_SETTINGS) {
-    // Back out of the WiFi rows and the user is where they left off, not on Home.
-    activityManager.goToSettings(SettingsSection::Network);
-  } else if (resume == BootResume::Silent) {
-    // target == home (or reader with no open book): land on home — don't fall
-    // through to the sleep-wake "resume reader" logic, which fires on stale
-    // openEpubPath + lastSleepFromReader from a prior session.
-    activityManager.goHome();
-  } else if (APP_STATE.openEpubPath.empty() || !APP_STATE.lastSleepFromReader ||
-             (!isSharedBackPower && mappedInputManager.isPressed(MappedInputManager::Button::Back)) ||
-             APP_STATE.readerActivityLoadCount > 0) {
-    // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity
-    // crashed (indicated by readerActivityLoadCount > 0)
-    activityManager.goHome(HomeMenuItem::NONE, cleanInitialHome);
+  // Sampled now: on the passcode screen Back deletes a digit.
+  const bool backHeldAtStart = !isSharedBackPower && mappedInputManager.isPressed(MappedInputManager::Button::Back);
+  // After the passcode screen the panel no longer holds the retained frame, so
+  // the first paint of Home or the book is an ordinary one.
+  // NovelKite: upstream's start-up routing lives inside this lambda so it can run
+  // after the passcode screen; re-apply upstream changes to the routing in here.
+  const auto openStartScreen = [=](const bool afterPasscode) {
+    if (recoveryFirmwareMode) {
+      // Skip normal home/reader routing: jump straight into the SD firmware picker.
+      activityManager.replaceActivity(
+          std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInputManager, /*recoveryMode=*/true));
+    } else if (rebootedFromPanic) {
+      // If we rebooted from a panic, go to crash report screen to show the panic info
+      activityManager.goToCrashReport();
+    } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_READER &&
+               !APP_STATE.openEpubPath.empty()) {
+      activityManager.goToReader(APP_STATE.openEpubPath);
+    } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_JOIN_NETWORK) {
+      // Rebooted on the way *into* File Transfer > Join Network for a fresh heap;
+      // resume that flow directly instead of landing on home.
+      activityManager.goToJoinNetwork();
+    } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_LIBRARY) {
+      // "Go to Library" after a Get Books download.
+      activityManager.goToLibrary();
+    } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_SETTINGS) {
+      // Back out of the WiFi rows and the user is where they left off, not on Home.
+      activityManager.goToSettings(SettingsSection::Network);
+    } else if (resume == BootResume::Silent) {
+      // target == home (or reader with no open book): land on home — don't fall
+      // through to the sleep-wake "resume reader" logic, which fires on stale
+      // openEpubPath + lastSleepFromReader from a prior session.
+      activityManager.goHome();
+    } else if (APP_STATE.openEpubPath.empty() || !APP_STATE.lastSleepFromReader || backHeldAtStart ||
+               APP_STATE.readerActivityLoadCount > 0) {
+      // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity
+      // crashed (indicated by readerActivityLoadCount > 0)
+      activityManager.goHome(HomeMenuItem::NONE, cleanInitialHome && !afterPasscode);
+    } else {
+      // Clear app state to avoid getting into a boot loop if the epub doesn't load
+      const auto path = APP_STATE.openEpubPath;
+      APP_STATE.openEpubPath = "";
+      APP_STATE.readerActivityLoadCount++;
+      APP_STATE.saveToFile();
+      // NovelKite: Sync On Wake fetches an EPUB's place once its page is on screen.
+      if (KOREADER_STORE.getSyncOnWake() && KOREADER_STORE.hasCredentials() && FsHelpers::hasEpubExtension(path)) {
+        WIFI_STORE.loadFromFile();
+        if (WIFI_STORE.getCredentialCount() > 0) wakesync::arm();
+      }
+      // The passcode screen has gone by then: never leave it up if the book cannot open.
+      if (!activityManager.goToReader(path, allowFastInitialReaderRefresh && !afterPasscode) && afterPasscode) {
+        activityManager.goHome();
+      }
+    }
+  };
+
+  // Every start and wake (a wake is a start too); a software restart of an
+  // unlocked session stays unlocked (see passcode::load()). The recovery picker
+  // waits for the code too: nothing can open over the lock screen.
+  if (passcode::locked()) {
+    activityManager.goToPasscodeLock([openStartScreen] { openStartScreen(true); });
   } else {
-    // Clear app state to avoid getting into a boot loop if the epub doesn't load
-    const auto path = APP_STATE.openEpubPath;
-    APP_STATE.openEpubPath = "";
-    APP_STATE.readerActivityLoadCount++;
-    APP_STATE.saveToFile();
-    activityManager.goToReader(path, allowFastInitialReaderRefresh);
+    openStartScreen(false);
   }
 
   if (resume == BootResume::Silent) {
@@ -1291,6 +1540,10 @@ void loop() {
   }
 
   renderer.setFadingFix(SETTINGS.fadingFix && CrossPointSettings::fadingFixSupported());
+
+#if FREEINK_DEVICE_PAPERS3
+  noteRunState(activityManager.isReaderActivity() ? RunState::Reading : RunState::Running);
+#endif
 
   // The ROM console does not depend on Arduino USB CDC's connection state.
   if ((Serial || FREEINK_LOG_TRANSPORT == FREEINK_LOG_TRANSPORT_ROM_PRINTF) && millis() - lastMemPrint >= 10000) {
@@ -1397,6 +1650,11 @@ void loop() {
         }
 #endif
       }
+#if CROSSPOINT_GRAY16_TUNING
+      else {
+        handleGray16Command(cmd);
+      }
+#endif
     }
   }
 
@@ -1436,7 +1694,7 @@ void loop() {
   // Check for any user activity (button press or release) or active background work
   static unsigned long lastActivityTime = millis();
   const bool userInput = gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() ||
-                         halTiltSensor.hadActivity() || remoteActed;
+                         halTiltSensor.hadActivity() || remoteActed || mappedInputManager.hasRemoteClick();
   if (userInput) lastInputTime = millis();
   idleDisplayWhileAwake();
   if (userInput || activityManager.preventAutoSleep() || debugWifiConnecting ||

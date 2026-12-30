@@ -82,6 +82,11 @@ class HalStorage {
 
 #define Storage HalStorage::getInstance()
 
+#ifdef CHAPTER_BUILD_PROFILE
+// Microseconds spent in buffered SD writes (HalFile::bufferWrites files) since last reset.
+extern uint32_t halBufferedWriteUs;
+#endif
+
 class HalFile : public Print {
   friend class HalStorage;
   class Impl;
@@ -117,6 +122,10 @@ class HalFile : public Print {
   bool isDirectory() const;
   void rewindDirectory();
   bool close();
+  // Keep small writes in RAM and pass them to SdFat in sector-aligned blocks of up to
+  // `capacity` bytes. Any other call on the file writes pending bytes first; close()
+  // frees the buffer. False (writes stay unbuffered) if the buffer cannot be allocated.
+  bool bufferWrites(size_t capacity);
   HalFile openNextFile();
   bool isOpen() const;
   operator bool() const;

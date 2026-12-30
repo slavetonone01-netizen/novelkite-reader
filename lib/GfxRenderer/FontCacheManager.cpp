@@ -29,11 +29,11 @@ void FontCacheManager::clearCache() {
 #endif
 }
 
-void FontCacheManager::releaseSdFontCaches() {
+void FontCacheManager::releaseSdFontCaches(const bool keepAdvanceTables) {
   if (releaseCb_) releaseCb_(releaseCtx_);
   if (fontDecompressor_) fontDecompressor_->clearCache();
   for (auto& [id, font] : sdCardFonts_) {
-    font->releaseResidentCaches();
+    font->releaseResidentCaches(keepAdvanceTables);
   }
 #if CROSSPOINT_VECTOR_FONTS
   for (auto& [id, font] : ttfFonts_) {
@@ -95,13 +95,6 @@ int FontCacheManager::getIdleLookaheadPages(const int fontId) const {
   (void)fontId;
   return 1;
 #endif
-}
-
-void FontCacheManager::resetStats() {
-  if (fontDecompressor_) fontDecompressor_->resetStats();
-  for (auto& [id, font] : sdCardFonts_) {
-    font->resetStats();
-  }
 }
 
 bool FontCacheManager::isScanning() const { return scanMode_ == ScanMode::Scanning; }
@@ -177,10 +170,7 @@ void FontCacheManager::recordText(const char* text, int fontId, EpdFontFamily::S
 FontCacheManager::PrewarmScope::PrewarmScope(FontCacheManager& manager, const bool accumulate)
     : manager_(&manager), accumulate_(accumulate) {
   manager_->scanMode_ = ScanMode::Scanning;
-  if (!accumulate_) {
-    manager_->clearCache();
-    manager_->resetStats();
-  }
+  if (!accumulate_) manager_->clearCache();
   manager_->scanCodepointCount_ = 0;
   manager_->scanFontCount_ = 0;
   manager_->scanOverflowWarned_ = false;

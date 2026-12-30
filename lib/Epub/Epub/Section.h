@@ -8,6 +8,7 @@
 
 #include "Epub.h"
 #include "ReaderRenderSpec.h"
+#include "WordWidthCache.h"
 
 class Page;
 class GfxRenderer;
@@ -22,6 +23,10 @@ class Section {
   HalFile file;
 
   void writeSectionFileHeader(const ReaderRenderSpec& spec);
+#ifdef CHAPTER_BUILD_PROFILE
+  void logBuildProfile(int page);
+  void logBuildProfileSummary();
+#endif
   uint32_t onPageComplete(std::unique_ptr<Page> page);
 
   // Page-offset table entry, kept in RAM while an incremental build is running so
@@ -55,6 +60,8 @@ class Section {
     // the EMA is stepped once per build advance (not per redraw) to damp that wobble.
     float smoothedEstimate = 0;
     uint32_t smoothedAtConsumed = 0;
+    // Widths of repeated words, kept for the whole build (null: measure every word).
+    WordWidthCachePtr wordWidths;
   };
   std::unique_ptr<BuildContext> build_;
   bool buildComplete_ = false;
@@ -75,6 +82,7 @@ class Section {
   // Builds write here and are swapped over filePath only on commit, so a prior
   // partial/finalized file stays readable while a rebuild is in progress.
   std::string binTmpPath() const { return filePath + ".part"; }
+  std::string htmlCachePath() const;
   std::unique_ptr<Page> loadPageAt(int page) const;
   // Read a page already laid out by the in-progress build (page < build LUT size), from
   // the partially-written tmp .bin without disturbing the build's write cursor.
@@ -130,12 +138,16 @@ class Section {
   // Resolve an anchor from the in-progress build first, then the on-disk anchor map
   // (covers finalized sections and partials from a previous session).
   std::optional<uint16_t> findAnchor(const std::string& anchor) const;
+  // Find an anchor the map does not hold (a <span id>, or one past the cap) by scanning the cached HTML.
+  std::optional<uint16_t> findUnindexedAnchor(const std::string& anchor) const;
   // Select a TOC boundary without reopening the anchor map for every story.
   int getTocIndexForPage(int page) const;
 
   // True if this spine's unzipped HTML is already cached, so a build won't pay the (multi-second on a
   // giant spine) zip inflation. Lets the reader skip the indexing popup on a fast reopen/rebuild.
   bool hasHtmlCache() const;
+  // Where a spine's unzipped HTML is cached; the file exists only once complete.
+  static std::string htmlCachePathFor(const Epub& epub, int spineIndex);
 
   // Look up the page number for an anchor id from the section cache file.
   std::optional<uint16_t> getPageForAnchor(const std::string& anchor) const;

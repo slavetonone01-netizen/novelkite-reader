@@ -6,16 +6,25 @@
 #include <array>
 
 #include "HyphenationCommon.h"
+#include "SdHyphenation.h"
+#include "generated/hyph-be.trie.h"
+#include "generated/hyph-bg.trie.h"
+#include "generated/hyph-ca.trie.h"
+#include "generated/hyph-da.trie.h"
 #include "generated/hyph-de.trie.h"
 #include "generated/hyph-en.trie.h"
 #include "generated/hyph-es.trie.h"
 #include "generated/hyph-fi.trie.h"
 #include "generated/hyph-fr.trie.h"
+#include "generated/hyph-hr.trie.h"
 #include "generated/hyph-it.trie.h"
+#include "generated/hyph-lt.trie.h"
 #include "generated/hyph-pl.trie.h"
 #include "generated/hyph-pt.trie.h"
 #include "generated/hyph-ru.trie.h"
+#include "generated/hyph-sl.trie.h"
 #include "generated/hyph-sv.trie.h"
+#include "generated/hyph-tr.trie.h"
 #include "generated/hyph-uk.trie.h"
 
 namespace {
@@ -32,8 +41,17 @@ LanguageHyphenator ukrainianHyphenator(uk_patterns, isCyrillicLetter);
 LanguageHyphenator polishHyphenator(pl_patterns, isLatinLetter);
 LanguageHyphenator finnishHyphenator(fi_patterns, isLatinLetter);
 LanguageHyphenator portugueseHyphenator(pt_patterns, isLatinLetter);
+// Small pattern sets for more UI languages; larger ones come from the SD card (SdHyphenation.h).
+LanguageHyphenator danishHyphenator(da_patterns, isLatinLetter);
+LanguageHyphenator catalanHyphenator(ca_patterns, isLatinLetter);
+LanguageHyphenator croatianHyphenator(hr_patterns, isLatinLetter);
+LanguageHyphenator slovenianHyphenator(sl_patterns, isLatinLetter);
+LanguageHyphenator lithuanianHyphenator(lt_patterns, isLatinLetter);
+LanguageHyphenator turkishHyphenator(tr_patterns, isLatinLetter);
+LanguageHyphenator bulgarianHyphenator(bg_patterns, isCyrillicLetter);
+LanguageHyphenator belarusianHyphenator(be_patterns, isCyrillicLetter);
 
-using EntryArray = std::array<LanguageEntry, 11>;
+using EntryArray = std::array<LanguageEntry, 19>;
 
 const EntryArray& entries() {
   static const EntryArray kEntries = {{{"english", "en", &englishHyphenator},
@@ -46,7 +64,15 @@ const EntryArray& entries() {
                                        {"swedish", "sv", &swedishHyphenator},
                                        {"ukrainian", "uk", &ukrainianHyphenator},
                                        {"finnish", "fi", &finnishHyphenator},
-                                       {"portuguese", "pt", &portugueseHyphenator}}};
+                                       {"portuguese", "pt", &portugueseHyphenator},
+                                       {"danish", "da", &danishHyphenator},
+                                       {"catalan", "ca", &catalanHyphenator},
+                                       {"croatian", "hr", &croatianHyphenator},
+                                       {"slovenian", "sl", &slovenianHyphenator},
+                                       {"lithuanian", "lt", &lithuanianHyphenator},
+                                       {"turkish", "tr", &turkishHyphenator},
+                                       {"bulgarian", "bg", &bulgarianHyphenator},
+                                       {"belarusian", "be", &belarusianHyphenator}}};
   return kEntries;
 }
 
@@ -56,5 +82,5 @@ const LanguageHyphenator* getLanguageHyphenatorForPrimaryTag(const std::string& 
   const auto& allEntries = entries();
   const auto it = std::find_if(allEntries.begin(), allEntries.end(),
                                [&primaryTag](const LanguageEntry& entry) { return primaryTag == entry.primaryTag; });
-  return (it != allEntries.end()) ? it->hyphenator : nullptr;
+  return (it != allEntries.end()) ? it->hyphenator : sdHyphenatorFor(primaryTag);
 }

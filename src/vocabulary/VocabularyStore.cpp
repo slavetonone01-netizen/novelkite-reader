@@ -226,12 +226,12 @@ bool recoverIncompleteRecord(HalFile& file) {
 }  // namespace
 
 bool VocabularyStore::append(const VocabularyContext& context, const std::string& word, const std::string& headword,
-                             const std::string& definition, const bool htmlDefinition) {
+                             const std::string& definition, const bool htmlDefinition, const bool definitionCut) {
   if (word.empty() || definition.empty()) return false;
 
   std::string plain;
   const std::string* exportedDefinition = &definition;
-  bool sourceTruncated = false;
+  bool sourceTruncated = definitionCut;
   if (htmlDefinition) {
     // Find the first text within 16 KiB of markup, but keep the actual HTML
     // conversion bounded to 4 KiB even on low-memory devices.
@@ -243,7 +243,7 @@ bool VocabularyStore::append(const VocabularyContext& context, const std::string
     const size_t end = start == 0 ? initialEnd : safeHtmlPrefixBytes(definition, start, MAX_HTML_INPUT_BYTES);
     if (end <= start) return false;
     const size_t bytes = end - start;
-    sourceTruncated = end < definition.size();
+    sourceTruncated = definitionCut || end < definition.size();
     const auto heap = HalMemory::getDefaultHeap();
     if (heap.largestBlockBytes < bytes + 1 || heap.freeBytes < bytes + 8 * 1024) {
       LOG_ERR("VOCAB", "Not enough memory to export formatted definition");
@@ -289,7 +289,10 @@ bool VocabularyStore::append(const VocabularyContext& context, const std::string
   record.raw(",\"definition\":");
   const auto& text = *exportedDefinition;
   size_t definitionBytes = std::min(text.size(), MAX_DEFINITION_BYTES);
-  if (definitionBytes < text.size()) definitionBytes = utf8SafeTruncateBuffer(text.data(), definitionBytes);
+  // A cut entry may also end inside a character.
+  if (definitionBytes < text.size() || definitionCut) {
+    definitionBytes = utf8SafeTruncateBuffer(text.data(), definitionBytes);
+  }
   bool definitionTruncated = sourceTruncated || definitionBytes < text.size();
   if (definitionBytes < text.size() && definitionBytes > 0) {
     const size_t lastLine = text.rfind('\n', definitionBytes - 1);

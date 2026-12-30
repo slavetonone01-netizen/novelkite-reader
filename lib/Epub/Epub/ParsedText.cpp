@@ -16,10 +16,18 @@
 #include <string_view>
 #include <vector>
 
+#include "BuildProfile.h"
 #include "CjkBreaks.h"
+#include "ReaderRenderSpec.h"
 #include "TokenBoundary.h"
+#include "WordWidthCache.h"
 #include "hyphenation/HyphenationCommon.h"
 #include "hyphenation/Hyphenator.h"
+
+// Experiment: -DCHAPTER_BUILD_O2 builds this hot chapter-build code for speed.
+#ifdef CHAPTER_BUILD_O2
+#pragma GCC optimize("O2")
+#endif
 
 constexpr int MAX_COST = std::numeric_limits<int>::max();
 
@@ -62,6 +70,7 @@ uint32_t lastCodepoint(const std::string_view word) {
 bool containsSoftHyphen(const std::string_view word) { return word.find(SOFT_HYPHEN_UTF8) != std::string_view::npos; }
 
 bool containsCjkBreakableCodepoint(const std::string& text) {
+  if (!CjkBreaks::mayContainCjkBreakable(text)) return false;
   const auto* ptr = reinterpret_cast<const unsigned char*>(text.c_str());
   while (*ptr) {
     const uint32_t cp = utf8NextCodepoint(&ptr);
@@ -756,16 +765,14 @@ void ParsedText::setRubyGroupAt(size_t startIndex, size_t count, const std::stri
   }
 }
 
-void ParsedText::ensureRubyCapacity() {
-  // No-op: rubyTexts is a std::deque (chunked growth, no capacity to pre-reserve
-  // and no large contiguous reallocation to avoid). Kept for call-site stability.
-}
-
 int ParsedText::resolveFirstLineIndent(const bool isFirstLine, const GfxRenderer& renderer, const int fontId) const {
   if (firstLineConsumed || !isFirstLine || !isNaturalAlign) {
     return 0;
   }
   if (blockStyle.textIndentDefined && blockStyle.textIndent < 0) return blockStyle.textIndent;
+  if (paragraphIndentSpaces == PARAGRAPH_INDENT_BOOK_STYLE) {
+    return blockStyle.textIndentDefined ? blockStyle.textIndent : 0;
+  }
   if (paragraphIndentSpaces == 0) return 0;
   return scaleSpace(renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR), wordSpacingPercent) * paragraphIndentSpaces;
 }
@@ -778,6 +785,7 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
   if (words.empty() || maxLines == 0 || (stopRequested && *stopRequested)) {
     return;
   }
+  BUILD_PROFILE_SCOPE(Layout);
   // Measuring words and flattening lines both shape complex-script runs; the
   // memo makes the second pass reuse the first.
   const GfxRenderer::ShapingMemoScope shapingMemo(hasComplexWord);
@@ -862,21 +870,27 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
   const int pageWidth = viewportWidth;
   const bool styleFirstLine = firstLineSmallCaps && !paragraphStartEmitted;
   if (styleFirstLine) markFirstLineCandidates(renderer, fontId, pageWidth);
-  auto wordWidths = calculateWordWidths(renderer, fontId);
+  auto wordWidths = [&] {
+    BUILD_PROFILE_SCOPE(Measure);
+    return calculateWordWidths(renderer, fontId);
+  }();
 
   std::vector<size_t> lineBreakIndices;
-  if (styleFirstLine) {
-    // ::first-line styling changes the first line's widths: break that line alone with them,
-    // then lay out the rest unstyled below.
-    lineBreakIndices =
-        computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore, 1);
-    clearFirstLineMarksFrom(lineBreakIndices.front());
-  } else if (hyphenationEnabled || maxLines != SIZE_MAX) {
-    // Bounded layout must leave words beyond the emitted lines unsplit for a later width.
-    lineBreakIndices = computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues,
-                                                   wordNoSpaceBefore, maxLines);
-  } else {
-    lineBreakIndices = computeLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
+  {
+    BUILD_PROFILE_SCOPE(Breaks);
+    if (styleFirstLine) {
+      // ::first-line styling changes the first line's widths: break that line alone with them,
+      // then lay out the rest unstyled below.
+      lineBreakIndices =
+          computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore, 1);
+      clearFirstLineMarksFrom(lineBreakIndices.front());
+    } else if (hyphenationEnabled || maxLines != SIZE_MAX) {
+      // Bounded layout must leave words beyond the emitted lines unsplit for a later width.
+      lineBreakIndices = computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues,
+                                                     wordNoSpaceBefore, maxLines);
+    } else {
+      lineBreakIndices = computeLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
+    }
   }
   const bool allLinesComputed = lineBreakIndices.back() == words.size();
   const size_t lineCount = lineBreakIndices.size() - (!includeLastLine && allLinesComputed ? 1 : 0);
@@ -1031,13 +1045,86 @@ uint8_t ParsedText::sizeSlotFor(const float scale, const uint32_t family) {
   return nearest;
 }
 
+// Direct-mapped: a word's slot is a hash of its text, font, style and spacing. An entry is
+// used only when all of them match exactly, so a cached width equals a measured one.
+struct WordWidthCache {
+  static constexpr size_t SLOTS = 128;
+  static constexpr size_t MAX_TEXT = 13;
+  struct Entry {
+    int32_t fontId;
+    uint16_t width;
+    uint8_t style;
+    int8_t spacing;
+    uint8_t length;  // 0 = empty
+    char text[MAX_TEXT];
+  };
+  Entry entries[SLOTS] = {};
+};
+static_assert(sizeof(WordWidthCache) == WORD_WIDTH_CACHE_BYTES, "update WORD_WIDTH_CACHE_BYTES");
+
+namespace {
+WordWidthCache* activeWordWidthCache = nullptr;
+
+// Measuring an ASCII word in a built-in font reads only the font's fixed tables, so its
+// width depends on nothing but the key. SD-card and vector fonts load data while measuring.
+bool wordWidthCacheable(const GfxRenderer& renderer, const int fontId, const std::string_view word,
+                        const uint8_t focusBoundary) {
+  if (focusBoundary != 0 || word.empty() || word.size() > WordWidthCache::MAX_TEXT || word == " ") return false;
+  for (const char c : word) {
+    if (static_cast<unsigned char>(c) >= 0x80) return false;
+  }
+  return !renderer.isSdCardFont(fontId) && renderer.getTtfFonts().count(fontId) == 0;
+}
+}  // namespace
+
+void WordWidthCacheDeleter::operator()(WordWidthCache* cache) const {
+  if (activeWordWidthCache == cache) activeWordWidthCache = nullptr;
+  delete cache;
+}
+
+WordWidthCachePtr installWordWidthCache() {
+  if (activeWordWidthCache) return WordWidthCachePtr();
+  WordWidthCachePtr cache(new (std::nothrow) WordWidthCache());
+  activeWordWidthCache = cache.get();
+  return cache;
+}
+
 std::vector<uint16_t> ParsedText::calculateWordWidths(const GfxRenderer& renderer, const int fontId) {
   std::vector<uint16_t> wordWidths;
   wordWidths.reserve(words.size());
 
+  WordWidthCache* const cache = activeWordWidthCache;
   for (size_t i = 0; i < words.size(); ++i) {
-    wordWidths.push_back(measureFocusWordWidth(renderer, wordFontId(i, fontId), wordAt(i), getWordStyleAt(i),
-                                               wordFocusBoundary[i], blockStyle.characterSpacing, wordSpacingPercent));
+    const int measureFontId = wordFontId(i, fontId);
+    const std::string_view word = wordAt(i);
+    const auto style = getWordStyleAt(i);
+    const auto measure = [&] {
+      return measureFocusWordWidth(renderer, measureFontId, word, style, wordFocusBoundary[i],
+                                   blockStyle.characterSpacing, wordSpacingPercent);
+    };
+    if (!cache || !wordWidthCacheable(renderer, measureFontId, word, wordFocusBoundary[i])) {
+      wordWidths.push_back(measure());
+      continue;
+    }
+    uint32_t hash = 2166136261u;
+    for (const char c : word) hash = (hash ^ static_cast<uint8_t>(c)) * 16777619u;
+    hash = (hash ^ static_cast<uint32_t>(measureFontId)) * 16777619u;
+    hash = (hash ^ static_cast<uint8_t>(style)) * 16777619u;
+    hash = (hash ^ static_cast<uint8_t>(blockStyle.characterSpacing)) * 16777619u;
+    auto& entry = cache->entries[(hash ^ (hash >> 16)) % WordWidthCache::SLOTS];
+    if (entry.length == word.size() && entry.fontId == measureFontId && entry.style == static_cast<uint8_t>(style) &&
+        entry.spacing == blockStyle.characterSpacing && memcmp(entry.text, word.data(), word.size()) == 0) {
+      wordWidths.push_back(entry.width);
+      continue;
+    }
+    const uint16_t width = measure();
+    entry.fontId = measureFontId;
+    entry.width = width;
+    entry.style = static_cast<uint8_t>(style);
+    entry.spacing = blockStyle.characterSpacing;
+    entry.length = static_cast<uint8_t>(word.size());
+    memcpy(entry.text, word.data(), word.size());
+    wordWidths.push_back(width);
   }
 
   // Adjust widths for ruby groups to comply with JLReq standards
@@ -1170,6 +1257,25 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
 
   const size_t totalWordCount = words.size();
 
+  // The gap before word j does not depend on where its line starts, so measure each gap once
+  // instead of once per candidate line start (about ten font lookups per word saved).
+  std::vector<int16_t> gapBefore(totalWordCount, 0);
+  for (size_t j = 1; j < totalWordCount; ++j) {
+    if (continuesVec[j]) {
+      // Attached and breakable-attached boundaries both use kerning when kept on one line.
+      gapBefore[j] =
+          static_cast<int16_t>(renderer.getKerning(fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)),
+                                                   getWordStyleAt(j - 1), blockStyle.characterSpacing));
+    } else if (noSpaceBeforeVec[j]) {
+      gapBefore[j] = blockStyle.characterSpacing;
+    } else {
+      gapBefore[j] =
+          static_cast<int16_t>(scaleSpace(renderer.getSpaceAdvance(fontId, lastCodepoint(wordAt(j - 1)),
+                                                                   firstCodepoint(wordAt(j)), getWordStyleAt(j - 1)),
+                                          wordSpacingPercent));
+    }
+  }
+
   // DP table to store the minimum badness (cost) of lines starting at index i
   std::vector<int> dp(totalWordCount);
   // 'ans[i]' stores the index 'j' of the *last word* in the optimal line starting at 'i'
@@ -1187,19 +1293,8 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
     const int effectivePageWidth = i == 0 ? pageWidth - firstLineIndent : pageWidth;
 
     for (size_t j = i; j < totalWordCount; ++j) {
-      // Add space before word j, unless it's the first word on the line or a continuation
-      int gap = 0;
-      if (j > static_cast<size_t>(i) && continuesVec[j]) {
-        // Attached and breakable-attached boundaries both use kerning when kept on one line.
-        gap = renderer.getKerning(fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)),
-                                  getWordStyleAt(j - 1), blockStyle.characterSpacing);
-      } else if (j > static_cast<size_t>(i) && noSpaceBeforeVec[j]) {
-        gap = blockStyle.characterSpacing;
-      } else if (j > static_cast<size_t>(i)) {
-        gap = scaleSpace(renderer.getSpaceAdvance(fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)),
-                                                  getWordStyleAt(j - 1)),
-                         wordSpacingPercent);
-      }
+      // Add the gap before word j, unless it's the first word on the line
+      const int gap = j > static_cast<size_t>(i) ? gapBefore[j] : 0;
 
       // Calculate extraStartOffset for the first word on the line (i) (protect left margin)
       const int extraStartOffset = (j == i) ? calculateRubyExtraStartOffset(i, totalWordCount, renderer, fontId) : 0;
@@ -1387,7 +1482,10 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
   // annotation, so the hyphenator sees the whole word and every legal break is reachable.
   // Hangul breaks come first so they win a tie against a hyphenated break at the same width.
   auto breakInfos = hangulLineEndBreaks(word);
-  const auto hyphenBreaks = Hyphenator::breakOffsets(word, allowFallbackBreaks);
+  const auto hyphenBreaks = [&] {
+    BUILD_PROFILE_SCOPE(Hyphenate);
+    return Hyphenator::breakOffsets(word, allowFallbackBreaks);
+  }();
   breakInfos.insert(breakInfos.end(), hyphenBreaks.begin(), hyphenBreaks.end());
   if (breakInfos.empty()) {
     return false;

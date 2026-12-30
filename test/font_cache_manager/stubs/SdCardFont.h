@@ -12,7 +12,12 @@ class SdCardFont {
   };
 
   void clearCache() {}
-  void releaseResidentCaches() {}
+  void releaseResidentCaches(bool keepAdvanceTable = false) {
+    ++releaseCount;
+    keptAdvanceTable = keepAdvanceTable;
+  }
+  int releaseCount = 0;
+  bool keptAdvanceTable = false;
   int prewarm(const char* text, uint8_t styleMask, bool, bool, bool accumulate) {
     auto& call = prewarmCalls[prewarmCallCount++];
     std::snprintf(call.text, sizeof(call.text), "%s", text);
@@ -21,8 +26,6 @@ class SdCardFont {
     return 0;
   }
   uint8_t resolveStyle(uint8_t style) const { return resolvedStyles[style & 0x03]; }
-  void logStats(const char*) {}
-  void resetStats() {}
 
   PrewarmCall prewarmCalls[4] = {};
   int prewarmCallCount = 0;

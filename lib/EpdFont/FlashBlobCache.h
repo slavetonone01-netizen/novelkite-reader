@@ -2,16 +2,18 @@
 
 #include <cstdint>
 
-// Read-only copies of .cpfont layout fonts in internal flash, memory-mapped
-// for the shaper so a complex-script face costs no heap for its tables.
+// Read-only copies of SD card data in internal flash, memory-mapped so it
+// costs no heap: .cpfont layout fonts for the shaper, and hyphenation
+// patterns read from /hyphenation (SdHyphenation.cpp).
 //
-// No-PSRAM boards only: there an Indic layout font (5-80 KB) would otherwise
-// sit in the same internal DRAM the reader lives in. The "spiffs" data
+// No-PSRAM boards only: there an Indic layout font (5-80 KB) or a hyphenation
+// trie (up to 128 KB) would otherwise sit in the same internal DRAM the reader
+// lives in. The "spiffs" data
 // partition, which nothing else uses, is split into as many MAX_BLOB_BYTES
 // slots as it holds (up to 8; the 1 MB partition of a stock Xteink layout
 // holds 7) behind a one-sector directory. A blob is written once, keyed by its content hash, and
 // re-verified against that hash every time it is mapped; the oldest-written
-// idle slot is recycled first. Writes happen only when a font is used for the first
+// idle slot is recycled first. Writes happen only when a font or language is used for the first
 // time (or after its slot was recycled), so flash wear is negligible.
 //
 // Everything here is best-effort: acquire() returns nullptr whenever the

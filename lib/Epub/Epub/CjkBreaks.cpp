@@ -4,6 +4,11 @@
 
 #include "TokenBoundary.h"
 
+// Experiment: -DCHAPTER_BUILD_O2 builds this hot chapter-build code for speed.
+#ifdef CHAPTER_BUILD_O2
+#pragma GCC optimize("O2")
+#endif
+
 namespace CjkBreaks {
 
 bool isNoBreakBeforeCjkPunctuation(const uint32_t cp) {
@@ -97,7 +102,17 @@ bool hasBreakOpportunityBetween(const uint32_t leftCp, const uint32_t rightCp) {
   return boundaryAllowsBreak(leftCp, rightCp);
 }
 
+bool mayContainCjkBreakable(const std::string_view text) {
+  // Every CJK-breakable codepoint is U+1100 or above: a three- or four-byte sequence.
+  for (const char c : text) {
+    if (static_cast<unsigned char>(c) >= 0xE0) return true;
+  }
+  return false;
+}
+
 std::vector<size_t> characterBreakByteOffsets(const std::string& text) {
+  // Most words (Latin, Cyrillic, Greek) cannot hold one, so skip the codepoint walk.
+  if (!mayContainCjkBreakable(text)) return {};
   const auto* ptr = reinterpret_cast<const unsigned char*>(text.c_str());
   const auto* const start = ptr;
   uint32_t previous = utf8NextCodepoint(&ptr);

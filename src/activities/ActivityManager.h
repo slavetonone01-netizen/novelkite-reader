@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "MappedInputManager.h"
 #include "home/HomeMenu.h"
 #include "settings/SettingsSection.h"
+#include "util/EdgeLightSlide.h"
 #include "util/ScreenshotInfo.h"
 
 class Activity;    // forward declaration
@@ -41,6 +43,9 @@ class ActivityManager {
   MappedInputManager& mappedInput;
   std::vector<std::unique_ptr<Activity>> stackActivities;
   std::unique_ptr<Activity> currentActivity;
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+  EdgeLightSlide edgeLightSlide;
+#endif
 
   void exitActivity(const RenderLock& lock);
 
@@ -91,15 +96,19 @@ class ActivityManager {
   // Installs the update Home offered, in place of Home so its memory is free for the download.
   void goToOtaUpdate(std::string offeredVersion);
   void goToFileBrowser(std::string path = {});
-  void goToLibrary();
-  void goToReadingStats();
+  bool goToLibrary();
+  bool goToReadingStats();
   void goToBrowser();
-  void goToReader(std::string path, bool allowFastInitialRefresh = false);
-  void goToSleep(bool fromTimeout = false);
+  void goToPlugins();
+  bool goToReader(std::string path, bool allowFastInitialRefresh = false);
+  bool goToSleep(bool fromTimeout = false);
   void goToBoot();
   void goToFullScreenMessage(std::string message, EpdFontFamily::Style style = EpdFontFamily::REGULAR);
   void goToCrashReport();
-  void goHome(HomeMenuItem initialMenuItem = HomeMenuItem::NONE, bool cleanInitialRefresh = false);
+  // Passcode Lock at start-up; onUnlocked opens the screen the start was heading for.
+  void goToPasscodeLock(std::function<void()> onUnlocked);
+  void goHome(HomeMenuItem initialMenuItem = HomeMenuItem::NONE, bool cleanInitialRefresh = false,
+              bool forceDefaultHome = false);
 
   // This will move current activity to stack instead of deleting it
   void pushActivity(std::unique_ptr<Activity>&& activity);

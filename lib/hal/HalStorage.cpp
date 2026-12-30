@@ -3,7 +3,11 @@
 #include <FS.h>  // need to be included before SdFat.h for compatibility with FS.h's File class
 #include <Logging.h>
 #include <SDCardManager.h>
+#include <SectorWriteBuffer.h>
 #include <esp_heap_caps.h>
+#ifdef CHAPTER_BUILD_PROFILE
+#include <esp_timer.h>
+#endif
 #if FREEINK_CAP_USB_MSC
 #include <UsbMassStorage.h>
 #endif
@@ -19,6 +23,9 @@ freeink::UsbMassStorage usbMassStorage;
 }  // namespace
 
 HalStorage HalStorage::instance;
+#ifdef CHAPTER_BUILD_PROFILE
+uint32_t halBufferedWriteUs = 0;
+#endif
 
 HalStorage::HalStorage() {
   // Recursive so the same task can re-enter StorageLock without self-deadlock.
@@ -165,9 +172,45 @@ class HalFile::Impl {
   // issue #518 and the HAL note in CLAUDE.md.
   ~Impl() {
     HalStorage::StorageLock lock;
+    flushWrites();
     file.close();
   }
+  __attribute__((noinline)) bool flushWrites() {
+#ifdef CHAPTER_BUILD_PROFILE
+    if (writes.pending() == 0) return writes.flush(Sink{file});
+    const int64_t t0 = esp_timer_get_time();
+    const bool ok = writes.flush(Sink{file});
+    halBufferedWriteUs += static_cast<uint32_t>(esp_timer_get_time() - t0);
+    return ok;
+#else
+    return writes.flush(Sink{file});
+#endif
+  }
+  // Appending and curPosition() (a member read) need no lock: a HalFile belongs to
+  // one task. Sink takes it for SD access.
+  __attribute__((noinline)) size_t bufferedWrite(const uint8_t* src, size_t count) {
+#ifdef CHAPTER_BUILD_PROFILE
+    return writes.write(
+        src, count, [this] { return file.curPosition(); },
+        [this](const uint8_t* data, size_t len) {
+          const int64_t t0 = esp_timer_get_time();
+          const size_t n = Sink{file}(data, len);
+          halBufferedWriteUs += static_cast<uint32_t>(esp_timer_get_time() - t0);
+          return n;
+        });
+#else
+    return writes.write(src, count, [this] { return file.curPosition(); }, Sink{file});
+#endif
+  }
   FsFile file;
+  SectorWriteBuffer writes;
+  struct Sink {
+    FsFile& file;
+    size_t operator()(const uint8_t* data, size_t len) const {
+      HalStorage::StorageLock lock;  // recursive: callers may already hold it
+      return file.write(data, len);
+    }
+  };
 };
 
 HalFile::HalFile() = default;
@@ -233,6 +276,7 @@ bool HalStorage::removeDir(const char* path) { HAL_STORAGE_WRAPPED_CALL(removeDi
 #define HAL_FILE_WRAPPED_CALL(method, ...) \
   HalStorage::StorageLock lock;            \
   assert(impl != nullptr);                 \
+  impl->flushWrites();                     \
   return impl->file.method(__VA_ARGS__);
 
 #define HAL_FILE_FORWARD_CALL(method, ...) \
@@ -241,9 +285,10 @@ bool HalStorage::removeDir(const char* path) { HAL_STORAGE_WRAPPED_CALL(removeDi
 
 void HalFile::flush() { HAL_FILE_WRAPPED_CALL(flush, ); }
 size_t HalFile::getName(char* name, size_t len) { HAL_FILE_WRAPPED_CALL(getName, name, len); }
-size_t HalFile::size() { HAL_FILE_FORWARD_CALL(size, ); }              // already thread-safe, no need to wrap
-size_t HalFile::fileSize() { HAL_FILE_FORWARD_CALL(fileSize, ); }      // already thread-safe, no need to wrap
-uint64_t HalFile::fileSize64() { HAL_FILE_FORWARD_CALL(fileSize, ); }  // already thread-safe, no need to wrap
+// Pending buffered writes would be missing from the size, so these take the wrapped path.
+size_t HalFile::size() { return fileSize64(); }
+size_t HalFile::fileSize() { return fileSize64(); }
+uint64_t HalFile::fileSize64() { HAL_FILE_WRAPPED_CALL(fileSize, ); }
 uint32_t HalFile::modificationTime() {
   HalStorage::StorageLock lock;
   uint16_t date = 0;
@@ -251,21 +296,44 @@ uint32_t HalFile::modificationTime() {
   if (!impl || !impl->file.getModifyDateTime(&date, &time) || date == 0) return 0;
   return (static_cast<uint32_t>(date) << 16) | time;
 }
-bool HalFile::seek(size_t pos) { HAL_FILE_WRAPPED_CALL(seekSet, pos); }
+bool HalFile::seek(size_t pos) { return seek64(pos); }
 bool HalFile::seek64(uint64_t pos) { HAL_FILE_WRAPPED_CALL(seekSet, pos); }
 bool HalFile::seekCur(int64_t offset) { HAL_FILE_WRAPPED_CALL(seekCur, offset); }
-bool HalFile::seekSet(size_t offset) { HAL_FILE_WRAPPED_CALL(seekSet, offset); }
+bool HalFile::seekSet(size_t offset) { return seek(offset); }
 bool HalFile::truncate(const uint64_t length) { HAL_FILE_WRAPPED_CALL(truncate, length); }
 int HalFile::available() const { HAL_FILE_WRAPPED_CALL(available, ); }
-size_t HalFile::position() const { HAL_FILE_WRAPPED_CALL(position, ); }
+size_t HalFile::position() const {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  return impl->file.position() + impl->writes.pending();
+}
 int HalFile::read(void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(read, buf, count); }
-int HalFile::read() { HAL_FILE_WRAPPED_CALL(read, ); }
-size_t HalFile::write(const uint8_t* buf, size_t count) { HAL_FILE_WRAPPED_CALL(write, buf, count); }
-size_t HalFile::write(const void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(write, buf, count); }
-size_t HalFile::write(uint8_t b) { HAL_FILE_WRAPPED_CALL(write, b); }
+int HalFile::read() {
+  uint8_t b;
+  return read(&b, 1) == 1 ? b : -1;
+}
+size_t HalFile::write(const uint8_t* buf, size_t count) {
+  assert(impl != nullptr);
+  if (impl->writes.active()) return impl->bufferedWrite(buf, count);
+  return Impl::Sink{impl->file}(buf, count);
+}
+size_t HalFile::write(const void* buf, size_t count) { return write(static_cast<const uint8_t*>(buf), count); }
+size_t HalFile::write(uint8_t b) { return write(&b, 1); }
 bool HalFile::isDirectory() const { HAL_FILE_FORWARD_CALL(isDirectory, ); }  // already thread-safe, no need to wrap
 void HalFile::rewindDirectory() { HAL_FILE_WRAPPED_CALL(rewindDirectory, ); }
-bool HalFile::close() { HAL_FILE_WRAPPED_CALL(close, ); }
+bool HalFile::close() {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  const bool written = impl->flushWrites();
+  impl->writes.release();
+  return impl->file.close() && written;
+}
+bool HalFile::bufferWrites(const size_t capacity) {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  impl->flushWrites();
+  return impl->writes.allocate(capacity);
+}
 HalFile HalFile::openNextFile() {
   HalStorage::StorageLock lock;
   assert(impl != nullptr);

@@ -1,6 +1,7 @@
 #include "BmpViewerActivity.h"
 
 #include <Bitmap.h>
+#include <BitmapHelpers.h>
 #include <Epub/blocks/ImageBlock.h>
 #include <Epub/converters/JpegToFramebufferConverter.h>
 #include <Epub/converters/PngToFramebufferConverter.h>
@@ -34,7 +35,6 @@ constexpr char PHOTO_PIXEL_CACHE[] = "/.crosspoint/photo.pxc";
 constexpr size_t COPY_BUFFER_SIZE = 2048;
 // Bytes of each APP1 segment read to find the EXIF orientation.
 constexpr size_t EXIF_PROBE_BYTES = 1024;
-constexpr uint8_t GRAYSCALE_PALETTE[] = {0, 0, 0, 0, 85, 85, 85, 0, 170, 170, 170, 0, 255, 255, 255, 0};
 
 // enlarge: small images scale up to fit the screen instead of keeping their size.
 RenderConfig fitImage(const ImageDimensions& dimensions, const GfxRenderer& renderer, const bool enlarge = false) {
@@ -144,8 +144,13 @@ bool BmpViewerActivity::renderImage() {
   const auto screenOrientation = renderer.getOrientation();
   const auto imageOrientation =
       static_cast<GfxRenderer::Orientation>((screenOrientation + 4 - (jpeg ? jpegQuarterTurns(filePath) : 0)) & 3);
+  // The decoder writes panel pixels: fit and decode in physical units, while
+  // the button hints stay in the UI's units.
   renderer.setOrientation(imageOrientation);
-  auto config = fitImage(dimensions, renderer, true);
+  auto config = [&] {
+    const GfxRenderer::PhysicalScope physical(renderer);
+    return fitImage(dimensions, renderer, true);
+  }();
   renderer.setOrientation(screenOrientation);
 
   // The first draw decodes and writes the 2-bit pixels; the gray planes and
@@ -155,7 +160,8 @@ bool BmpViewerActivity::renderImage() {
     ~PxcSlotGuard() { ImageBlock::releaseRenderCache(); }
   } pxcSlotGuard;
   if (Storage.exists(PHOTO_PIXEL_CACHE)) Storage.remove(PHOTO_PIXEL_CACHE);
-  config.cachePath = PHOTO_PIXEL_CACHE;
+  // A dithered photo is drawn once, so nothing would replay the cache.
+  if (!renderer.imagesDitheredInBw()) config.cachePath = PHOTO_PIXEL_CACHE;
   bool decoded = false;
 
   const bool hasPrevious = siblingImages.size() > 1 && currentImageIndex > 0;
@@ -165,9 +171,14 @@ bool BmpViewerActivity::renderImage() {
                                             hasPrevious ? "<" : "", hasNext ? ">" : "");
   const auto drawImage = [&]() {
     renderer.setOrientation(imageOrientation);
-    bool drawn = decoded && ImageBlock::renderCachedPixels(renderer, PHOTO_PIXEL_CACHE, config.x, config.y,
-                                                           config.maxWidth, config.maxHeight);
-    if (!drawn) drawn = decoded = decoder.decodeToFramebuffer(filePath, renderer, config);
+    bool drawn;
+    {
+      const GfxRenderer::PhysicalScope physical(renderer);
+      drawn = decoded && ImageBlock::renderCachedPixels(renderer, PHOTO_PIXEL_CACHE, config.x, config.y,
+                                                        config.maxWidth, config.maxHeight);
+      if (!drawn) drawn = decoded = decoder.decodeToFramebuffer(filePath, renderer, config);
+      if (drawn) renderer.preserveImagePolarity(config.x, config.y, config.maxWidth, config.maxHeight);
+    }
     renderer.setOrientation(screenOrientation);
     if (!drawn) return false;
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -175,6 +186,11 @@ bool BmpViewerActivity::renderImage() {
   };
 
   if (!drawImage()) return false;
+  // A dithered photo has no gray planes to show.
+  if (renderer.imagesDitheredInBw()) {
+    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+    return true;
+  }
 
   const bool absolute = renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported();
   if (absolute && !renderer.displayGrayscaleBase(HalDisplay::GrayscaleMode::Absolute)) return false;
@@ -213,6 +229,13 @@ void BmpViewerActivity::onEnter() {
   const auto pageHeight = renderer.getScreenHeight();
   Rect popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   GUI.fillPopupProgress(renderer, popupRect, 20);  // Initial 20% progress
+  // Night Mode on a panel with no gray pass: dither the photo in B/W, as the
+  // EPUB reader does, so its grays do not all turn black.
+  struct DitherScope {
+    GfxRenderer& renderer;
+    ~DitherScope() { renderer.setDitherImagesInBw(false); }
+  } ditherScope{renderer};
+  renderer.setDitherImagesInBw(display.isInverted() && !renderer.grayscaleCapabilities().supported());
   if (FsHelpers::hasPngExtension(filePath) || FsHelpers::hasJpgExtension(filePath)) {
     renderer.clearScreen();
     if (!renderImage()) {
@@ -235,9 +258,12 @@ void BmpViewerActivity::onEnter() {
     // 2. Parse headers to get dimensions
     if (bitmap.parseHeaders() == BmpReaderError::Ok) {
       int x, y;
+      // Image pixels are physical; lay them out in the screen's units.
+      const int imageWidth = renderer.bitmapWidth(bitmap);
+      const int imageHeight = renderer.bitmapHeight(bitmap);
 
-      if (bitmap.getWidth() > pageWidth || bitmap.getHeight() > pageHeight) {
-        float ratio = static_cast<float>(bitmap.getWidth()) / static_cast<float>(bitmap.getHeight());
+      if (imageWidth > pageWidth || imageHeight > pageHeight) {
+        float ratio = static_cast<float>(imageWidth) / static_cast<float>(imageHeight);
         const float screenRatio = static_cast<float>(pageWidth) / static_cast<float>(pageHeight);
 
         if (ratio > screenRatio) {
@@ -251,8 +277,8 @@ void BmpViewerActivity::onEnter() {
         }
       } else {
         // Center small images
-        x = (pageWidth - bitmap.getWidth()) / 2;
-        y = (pageHeight - bitmap.getHeight()) / 2;
+        x = (pageWidth - imageWidth) / 2;
+        y = (pageHeight - imageHeight) / 2;
       }
 
       // 4. Prepare Rendering
@@ -275,7 +301,9 @@ void BmpViewerActivity::onEnter() {
 
       // Draw UI hints on the base layer
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-      if (bitmap.hasGreyscale()) {
+      if (renderer.imagesDitheredInBw()) {
+        renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+      } else if (bitmap.hasGreyscale()) {
         const bool absolute = renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported();
         if (absolute && !renderer.displayGrayscaleBase(HalDisplay::GrayscaleMode::Absolute)) return;
         if (!absolute) renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
@@ -355,6 +383,8 @@ bool BmpViewerActivity::saveJpegSleepCover() {
     if (!keepBmpTemp) Storage.remove(CUSTOM_SLEEP_TMP_BMP);
   }};
 
+  // The sleep image is built from panel pixels.
+  const GfxRenderer::PhysicalScope physical(renderer);
   JpegToFramebufferConverter decoder;
   ImageDimensions dimensions;
   if (!decoder.getDimensions(filePath, dimensions)) return false;
@@ -418,15 +448,7 @@ bool BmpViewerActivity::saveJpegSleepCover() {
     return false;
   }
   if (!Storage.openFileForWrite("BMP", CUSTOM_SLEEP_TMP_BMP, output)) return false;
-  BmpHeader header;
-  createBmpHeader(&header, outWidth, outHeight, BmpRowOrder::TopDown);
-  header.infoHeader.biBitCount = 2;
-  header.infoHeader.biClrUsed = header.infoHeader.biClrImportant = 4;
-  header.infoHeader.biSizeImage = bmpRowBytes * outHeight;
-  header.fileHeader.bfOffBits = sizeof(header) - sizeof(header.colors) + sizeof(GRAYSCALE_PALETTE);
-  header.fileHeader.bfSize = header.fileHeader.bfOffBits + header.infoHeader.biSizeImage;
-  if (output.write(&header, sizeof(header) - sizeof(header.colors)) != sizeof(header) - sizeof(header.colors) ||
-      output.write(GRAYSCALE_PALETTE, sizeof(GRAYSCALE_PALETTE)) != sizeof(GRAYSCALE_PALETTE)) {
+  if (!writeBmpHeader(output, outWidth, outHeight, 2, BmpRowOrder::TopDown)) {
     LOG_ERR("BMP", "Failed to write sleep image header");
     return false;
   }

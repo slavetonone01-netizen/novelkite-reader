@@ -25,6 +25,7 @@ class HttpDownloader {
     FILE_ERROR,
     ABORTED,
     UNAUTHORIZED,  // 401/403: callers holding a refreshable credential can retry
+    TOO_BIG,       // response exceeds the requested file size limit
   };
 
   // Pre-flight floor for starting a TLS transfer. Below this the session or
@@ -91,6 +92,12 @@ class HttpDownloader {
 
   static bool fetchUrl(const std::string& url, const DataCallback& onData, const FetchOptions& options);
 
+#if CROSSPOINT_DESSEN_APPS
+  // Send one request and stream the response body. Returns 0 on transport failure.
+  static int request(const char* method, const std::string& url, const std::vector<Header>& headers,
+                     const uint8_t* body, size_t bodySize, const DataCallback& onData);
+#endif
+
   /**
    * POST an application/x-www-form-urlencoded body (e.g. an OAuth token
    * request) and collect the response body (any status) into outResponse,
@@ -107,11 +114,31 @@ class HttpDownloader {
    * downgradeRedirectsToHttp rewrites followed redirect targets from https to
    * http so the bulk transfer skips a second TLS session (and its ~17KB record
    * buffer — the OOM site on low-heap C3 boards).
+   * The staged file is limited to maxBytes. bytesOut receives the installed byte count.
+   * shouldAbort, unlike progress, is also asked while the client waits (connect,
+   * TLS handshake, headers, a stalled body), so a caller reading input there can
+   * stop a silent server at once; true aborts (ABORTED), as cancelFlag does.
    */
   static DownloadError downloadToFile(const std::string& url, const std::string& destPath,
                                       ProgressCallback progress = nullptr, const bool* cancelFlag = nullptr,
                                       const std::string& username = "", const std::string& password = "",
-                                      const std::vector<Header>& headers = {}, bool downgradeRedirectsToHttp = false);
+                                      const std::vector<Header>& headers = {}, bool downgradeRedirectsToHttp = false,
+                                      size_t* bytesOut = nullptr, size_t maxBytes = SIZE_MAX,
+                                      const std::function<bool()>& shouldAbort = nullptr);
+
+  /**
+   * GET the body from byte startOffset on (a Range request when non-zero) and
+   * stream it to onData; the caller owns the destination, so a transfer can
+   * continue across sleeps. A server that ignores the Range sends the whole
+   * body: onRestart runs before its first byte and must drop what the caller
+   * holds (false stops the transfer). shouldAbort is also asked while the
+   * client waits, so a deadline holds against a stalled server. OK only once
+   * the whole body arrived.
+   */
+  static DownloadError fetchFrom(const std::string& url, size_t startOffset, const DataCallback& onData,
+                                 const std::function<bool()>& onRestart, const std::function<bool()>& shouldAbort,
+                                 const std::string& username, const std::string& password,
+                                 const std::vector<Header>& headers = {});
 
   /**
    * POST a body (e.g. an LCP license to the fulfillment service) and stream

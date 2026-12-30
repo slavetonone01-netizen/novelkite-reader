@@ -41,7 +41,14 @@ class SyncRequest {
   static size_t serialize(const JsonDocument& doc, char* out, size_t size);
   static bool parse(JsonDocument& doc, char* text, size_t length);
 
+  // Background syncs (on the way into sleep, on wake) set a check that ends them early,
+  // for a button press or a time limit; every request after it returns true fails.
+  static void setStopCheck(bool (*check)()) { stopCheck = check; }
+  static bool stopRequested() { return stopCheck && stopCheck(); }
+
  private:
+  static inline bool (*stopCheck)() = nullptr;
+
   bool transfer(const std::string& url, const char* method, size_t payloadSize, JsonDocument& doc);
 
   char* buffer = nullptr;

@@ -42,8 +42,15 @@ class SourceReferenceTest(unittest.TestCase):
                 release_license.source_reference(Path(temporary))
 
     def test_sdk_mismatch_does_not_label_unrelated_sources_as_corresponding(self):
-        with patch.object(release_license, "git", side_effect=["reader-sha", "pinned-sdk", "other-sdk"]):
+        # The first git call is NovelKite's clean-tree check (empty = nothing uncommitted).
+        with patch.object(release_license, "git", side_effect=["", "reader-sha", "pinned-sdk", "other-sdk"]):
             with self.assertRaisesRegex(ValueError, "SDK checkout differs"):
+                release_license.build_license("default", "owner/reader", Path("packages"))
+
+    def test_uncommitted_changes_refuse_to_name_a_revision(self):
+        # NovelKite: the LICENSE names HEAD, so uncommitted changes would make it point at the wrong source.
+        with patch.object(release_license, "git", side_effect=[" M src/main.cpp"]):
+            with self.assertRaisesRegex(ValueError, "Commit the release first"):
                 release_license.build_license("default", "owner/reader", Path("packages"))
 
 

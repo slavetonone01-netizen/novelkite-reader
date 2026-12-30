@@ -57,6 +57,10 @@ syncEngine::Pull syncEngine::pull(const std::string& bookPath, const bool smartS
 
   pull.extensionsSynced = syncExtensions(bookPath, pull.documentHash);
   if (!pull.extensionsSynced) return pull;
+  if (SyncRequest::stopRequested()) {
+    pull.result = KOReaderSyncClient::NETWORK_ERROR;
+    return pull;
+  }
 
   pull.result = KOReaderSyncClient::getProgress(pull.documentHash, pull.remote);
   LOG_DBG("SYNC", "Remote progress: result=%d http=%d doc=%s", pull.result, KOReaderSyncClient::lastHttpCode,

@@ -24,6 +24,7 @@
 #include "util/AutoFlip.h"
 #include "util/DictionaryRegistry.h"
 #include "util/NightShift.h"
+#include "util/ParagraphIndentMigration.h"
 #include "util/SlideSwitch.h"
 
 // Build the font family setting dynamically. When registry is non-null, SD card fonts
@@ -281,6 +282,7 @@ inline SettingInfo buildDoublePowerButtonSetting() {
       "doublePwrBtn", StrId::STR_CAT_CONTROLS);
 }
 
+// --- NovelKite: home theme order and Night Shift time labels ---
 constexpr char UI_THEME_KEY[] = "uiTheme";
 
 struct HomeThemeOption {
@@ -381,23 +383,29 @@ inline bool isHiddenOnDevice(const SettingInfo& s) {
     // Frontlit and lightless variants of a board share one binary (EEGO A4);
     // presence is the I2C probe result from Frontlight.begin(). The slide
     // switch's position owns its bound function (the light at boot too).
+#if FREEINK_CAP_FRONTLIGHT
     case StrId::STR_RESTORE_LIGHT_ON_WAKE:
       return !Frontlight.present() || slideSwitchOwnsLight();
+#endif
     case StrId::STR_BRIGHTNESS:
     case StrId::STR_FRONTLIGHT:
+    case StrId::STR_EDGE_LIGHT_SWIPES:
       return !Frontlight.present();
     case StrId::STR_WARMTH:
       return !Frontlight.present() || !Frontlight.hasColorTemperature();
+    // Persisted on every button board, but only the X3/X4 renderer uses it.
+    case StrId::STR_SUNLIGHT_FADING_FIX:
+      return !CrossPointSettings::fadingFixSupported();
     case StrId::STR_NIGHT_MODE:
       return slideSwitchOwns(CrossPointSettings::SLIDE_SWITCH_NIGHT_MODE);
+#if FREEINK_CAP_TOUCH
     case StrId::STR_TOUCH_READER_CONTROLS:
       return slideSwitchOwns(CrossPointSettings::SLIDE_SWITCH_TOUCH_CONTROLS);
+#endif
     // Tilt page turn needs an IMU with a gyroscope. A failed probe on one boot
     // must not drop the saved value.
     case StrId::STR_TILT_PAGE_TURN:
       return !halTiltSensor.isAvailable();
-    case StrId::STR_AUTO_FLIP:
-      return !autoFlip::supported();
     // Clock settings need the RTC, as on the device (ClockSettingsActivity).
     case StrId::STR_CLOCK:
     case StrId::STR_CLOCK_FORMAT:
@@ -406,23 +414,47 @@ inline bool isHiddenOnDevice(const SettingInfo& s) {
     case StrId::STR_CLOCK_IN_HEADER:
     case StrId::STR_CLOCK_SYNCED:
       return !halClock.isAvailable();
+    // Hidden on touch boards: the Home button actions (X4 Pro) or the short
+    // power click (other touch boards) cover these shortcuts.
+    case StrId::STR_LONG_PRESS_MENU:
+      return BoardConfig::hasTouch();
+    case StrId::STR_AUTO_FLIP:
+      return !autoFlip::supported();
     // Night Shift reads the clock and its time zone, and must not change Night
     // mode behind a slide switch bound to it.
     case StrId::STR_NIGHT_SHIFT:
     case StrId::STR_NIGHT_SHIFT_START:
     case StrId::STR_NIGHT_SHIFT_END:
       return !halClock.isAvailable() || slideSwitchOwns(CrossPointSettings::SLIDE_SWITCH_NIGHT_MODE);
-    // Hidden on touch boards: the Home button actions (X4 Pro) or the short
-    // power click (other touch boards) cover these shortcuts.
-    case StrId::STR_LONG_PRESS_MENU:
-      return BoardConfig::hasTouch();
     default:
       return false;
   }
 }
 
-// Replaces the font family and size entries with options built from the fonts
-// present; other entries are left unchanged.
+// Replaces dynamic reader entries with options built on demand; other entries are left unchanged.
+inline std::vector<std::string> paragraphIndentOptionLabels() {
+  std::vector<std::string> options;
+  options.reserve(7);
+  options.push_back(I18N.get(StrId::STR_BOOK_S_STYLE));
+  for (uint8_t spaces = 0; spaces <= 5; ++spaces) {
+    options.push_back(std::to_string(spaces));
+  }
+  return options;
+}
+
+inline SettingInfo buildParagraphIndentSetting() {
+  SettingInfo s;
+  s.nameId = StrId::STR_PARAGRAPH_INDENTATION;
+  s.type = SettingType::ENUM;
+  s.enumStringValues = paragraphIndentOptionLabels();
+  s.key = "paragraphIndentSpaces";
+  s.category = StrId::STR_CAT_READER;
+  s.inTextSettings = true;
+  s.valueGetter = []() -> uint8_t { return paragraphIndentToMenuIndex(SETTINGS.paragraphIndentSpaces); };
+  s.valueSetter = [](uint8_t idx) { SETTINGS.paragraphIndentSpaces = paragraphIndentFromMenuIndex(idx); };
+  return s;
+}
+
 inline void buildFontOptions(SettingInfo& s, const SdCardFontRegistry* registry) {
   if (s.nameId == StrId::STR_FONT_FAMILY && registry && registry->getFamilyCount() > 0) {
     s = buildFontFamilySetting(registry);
@@ -430,6 +462,8 @@ inline void buildFontOptions(SettingInfo& s, const SdCardFontRegistry* registry)
     // Unconditional: even with no SD fonts installed the sizes come from the
     // built-in family rather than a fixed Small/Medium/Large/XL enum.
     s = buildFontSizeSetting(registry);
+  } else if (s.nameId == StrId::STR_PARAGRAPH_INDENTATION) {
+    s = buildParagraphIndentSetting();
   }
 }
 

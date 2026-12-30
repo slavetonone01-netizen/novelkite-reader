@@ -20,6 +20,10 @@ Not supported: dictionaries with 64-bit index offsets (`idxoffsetbits=64` in the
 
 ## Setting Up a Dictionary
 
+On NovelKite, the easiest way is the account page at app.novelkite.com: choose **Dictionary** and pick one. The reader checks on the way into sleep over saved Wi-Fi at most every two hours (every 10 minutes while a download is under way; the clock must be set), downloads for about a minute per sleep, resuming where it stopped, checks each file's SHA-256, puts it in its own folder under `/dictionaries/` (marked with a `.novelkite` file and a `LICENSE.txt`), and selects it unless another dictionary of yours is selected. Choosing another one removes the old folder once the new one is complete; **None** removes it at the next check. Only folders the reader made this way are ever removed.
+
+To add a dictionary yourself:
+
 1. Copy your dictionary folder(s) to `/dictionaries/` on the SD card — one dictionary per folder, e.g. `/dictionaries/webster/webster.idx` + `webster.dict.dz`. A hidden `/.dictionaries/` folder (dot-prefixed) works the same way, for keeping it out of the file browser.
 2. Open **Settings → Reader → Dictionary** on the device.
 3. Select a dictionary from the list, or **None** to disable lookups.
@@ -35,17 +39,21 @@ Two ways to start a lookup while reading:
 
 ### Selecting Text
 
+Picking a word opens the word panel at the bottom of the screen. It shows the word, its pronunciation when the entry has one, and the first lines of the definition, with **Highlight from Here**, **Search in Book** and **Full Definition** underneath. **Full Definition** opens the whole entry. See [Word Panel](../USER_GUIDE.md#55-word-panel) in the user guide.
+
+The panel searches the dictionary selected in **Settings → Reader → Dictionary** first. If the word is not there, it tries the other installed dictionaries that are already indexed, the ones whose folder name starts with the book's language (`dc:language`, for example `en-en`, `eng_wiktionary`, `English Wiktionary` or `Deutsch`) first. The panel never indexes a dictionary that is not selected; select it once to build its index. Every dictionary is tried with the word itself before any English word form, so *brother* is not looked up as *broth* while another dictionary has *brother*. The panel reads only the first 2 KB of each entry, so it stays fast with large entries; if the search takes longer than about 0.15 seconds it shows **Looking Up...** first.
+
 **On button-driven devices:**
 
 1. A selection cursor appears on a word. Use **Left/Right** to navigate between words in reading order, and the side **Up/Down** buttons to jump between lines or flip across nearby pages.
-2. Press **Confirm** (**Select**) to anchor the start of the selection.
-3. **Single word:** Press **Confirm** again immediately (**Look Up**) to look up the highlighted word.
-4. **Phrase / multiple words:** Use **Left/Right** or **Up/Down** to extend the highlighted selection across words, lines, or pages. Then press **Confirm** (**Look Up**).
-5. Press **Back** at any time to cancel and return to reading.
+2. Press **Confirm** (**Select**) to open the word panel. **Left/Right** choose an action; **Confirm** runs it.
+3. Press **Back** to close the panel and pick another word; press **Back** again to return to reading.
 
 **On touchscreen devices:**
 
-- Tap or drag the selection handles across words to highlight a word or phrase, then tap **Look Up**.
+- Tap a word, or press and hold a word on the page while reading. The word panel opens when you lift your finger. Tap an action, or outside the panel to close it.
+
+To look up a phrase on the X4 Pro, choose **Create Clipping** in the Reader Menu (or press and hold a word and choose **Highlight from Here**), drag the handles over the words, then tap **Look Up** above them. With buttons, only single words can be looked up.
 
 On the very first lookup with a dictionary (and again whenever the `.idx` or `.syn` source file changes), the reader shows *"Indexing dictionary…"* while it builds small sidecar files next to them — a `.qidx` for the word index, and a `.sidx` when a `.syn` synonym file is present. Each sidecar is rebuilt independently, only when its own source changes. This takes a few seconds for large dictionaries and makes all subsequent lookups fast. The sidecars can be deleted safely at any time — they will simply be rebuilt.
 
@@ -54,12 +62,12 @@ On the very first lookup with a dictionary (and again whenever the `.idx` or `.s
 1. **Direct match** — the word or phrase is searched case-insensitively in the dictionary index. Leading and trailing punctuation and whitespace are stripped automatically. Hebrew niqqud and cantillation marks are removed from the search term so pointed text can match unpointed headwords. Basic Arabic vowel marks (U+064B–U+0650, U+0652) and superscript alef (U+0670) are also removed; shaddah, hamza, and maddah remain significant. Multi-word phrases match dictionary entries containing spaces (such as idioms, phrasal verbs, or compound terms). An index may list the same headword more than once (one entry per part of speech, for example); every entry it lists is shown, each labelled with its headword.
 2. **Synonyms** — on a miss, if the dictionary ships a `.syn` file, alternate spellings and irregular forms recorded there are resolved to their headword (e.g. `oxen` → `ox`, `colour` → `color`). All the headwords a synonym points at are shown. This step is skipped if the `.sidx` sidecar could not be built (e.g. transient low memory during indexing); the dictionary otherwise stays usable, and the build is retried the next time it is opened.
 3. **Lowercase** — the index match ignores case for A–Z only. A word with capitals from the Latin-1, Latin Extended-A, Latin Extended Additional (which holds the accented Vietnamese letters, plus `Ơ` and `Ư`), Greek (U+0386–U+03AB) or Cyrillic (U+0400–U+042F) ranges, e.g. `Über`, `Việt` or `Привет` at the start of a sentence, is retried in lowercase, in the index and then in the synonyms. Capitals outside these ranges are not converted. A Greek word in all capitals keeps a regular sigma at its end (`ΟΔΟΣ` becomes `οδοσ`, not `οδος`), so it may not match.
-4. **Stemming** — still no match: common English word forms are retried automatically: possessives and plurals (`dogs` → `dog`, `stories` → `story`) and verb endings (`walked` → `walk`, `running` → `run`, `making` → `make`).
-5. **Not found** — a short popup appears. Touchscreen devices return to reading; buttons-only devices return to word selection.
+4. **Stemming** — still no match: common English word forms are retried automatically: possessives and plurals (`dogs` → `dog`, `stories` → `story`) and verb endings (`walked` → `walk`, `running` → `run`, `making` → `make`). The word panel then also tries, for English books (or books with no language set), irregular and comparative forms: `children` → `child`, `wolves` → `wolf`, `happier` → `happy`, `biggest` → `big`, `tried` → `try`, `went` → `go`. Full Definition opens the form and dictionary the panel found.
+5. **Not found** — for a single word, the word panel says **Not Found** and still offers its actions. For a phrase looked up from a selection, a short popup appears; touchscreen devices return to reading and buttons-only devices return to word selection.
 
 ## Vocabulary History
 
-Successful lookups started from a book page are appended to `/Vocabulary.txt` at the root of the SD card. This is separate from `My Clippings.txt`; looking up a word does not create a highlight. Failed lookups are not recorded, and an SD-card write failure does not interrupt the dictionary.
+Successful lookups started from a book page are appended to `/vocabulary.jsonl` at the root of the SD card, once per lookup: when the word panel finds a word, it records it right away, and opening **Full Definition** for that word does not add a second entry. A panel entry is made from the first 2 KB of the dictionary entry, so an HTML entry may be saved shorter than from **Full Definition**, and its `chapter` is the chapter of the page where the selection started. This is separate from `My Clippings.txt`; looking up a word does not create a highlight. Failed lookups are not recorded, and an SD-card write failure does not interrupt the dictionary.
 
 The file uses UTF-8 **JSON Lines**: one JSON object per line, versioned with `"v":1`. Each record has a random `id`, `word` (selected text), `headword` (dictionary match), `definition` (plain text), and `timestamp` (Unix seconds, or `null` when the clock is unavailable). It also includes `title`, `author`, `series`, `series_index`, `chapter`, `page` (1-based chapter page), `spine` (0-based EPUB spine index), and `start_offset` (EPUB source offset, or `null` when unavailable). Missing series information is represented by an empty name and a `null` index. Definitions are limited to 2 KiB, looked-up words and matched headwords to 160 UTF-8 bytes each, and book fields to bounded lengths. The `definition_truncated` boolean indicates whether the definition (but not the word or headword) was shortened; when possible the saved definition ends at a complete line. HTML dictionary definitions are converted to plain text.
 

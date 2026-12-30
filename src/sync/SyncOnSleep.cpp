@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "SyncEngine.h"
+#include "SyncRequest.h"
 
 namespace {
 struct SleepBook {
@@ -119,6 +120,10 @@ void syncEngine::syncOnSleep() {
   if (!upload) {
     LOG_INF("SYNC", "Sync on sleep: progress not uploaded (result=%d remote=%.4f local=%.4f)", remote.result,
             remote.remote.percentage, progress.percentage);
+    return;
+  }
+  if (SyncRequest::stopRequested()) {
+    LOG_INF("SYNC", "Sync on sleep: stopped before the upload");
     return;
   }
   progress.document = remote.documentHash;

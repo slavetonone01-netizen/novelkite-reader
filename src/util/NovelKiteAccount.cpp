@@ -3,11 +3,14 @@
 #include <BoardConfig.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
+#include <KOReaderCredentialStore.h>
+#include <Logging.h>
 
 #include "OpdsServerStore.h"
 
 namespace {
 constexpr char ACCOUNT_CATALOG_PREFIX[] = "https://app.novelkite.com/opds";
+constexpr char READING_SYNC_URL[] = "https://app.novelkite.com/sync";
 }  // namespace
 
 const OpdsServer* novelkite::account() {
@@ -15,6 +18,27 @@ const OpdsServer* novelkite::account() {
     if (server.url.rfind(ACCOUNT_CATALOG_PREFIX, 0) == 0 && !server.username.empty()) return &server;
   }
   return nullptr;
+}
+
+void novelkite::setUpReadingSync() {
+  const OpdsServer* server = account();
+  if (!server || server->password.empty()) return;
+  const bool ours = KOREADER_STORE.getServerUrl() == READING_SYNC_URL;
+  if (!KOREADER_STORE.hasCredentials() && (ours || KOREADER_STORE.getServerUrl().empty())) {
+    KOREADER_STORE.setServerUrl(READING_SYNC_URL);
+    KOREADER_STORE.setServerType(KOReaderServerType::CROSSPOINT);
+    // The same file has the same id on every reader, whatever it is called.
+    KOREADER_STORE.setMatchMethod(DocumentMatchMethod::BINARY);
+    KOREADER_STORE.setSyncClippings(true);
+    KOREADER_STORE.setSyncOnSleep(true);
+  } else if (!ours || KOREADER_STORE.getUsername() != server->username ||
+             KOREADER_STORE.getPassword() == server->password) {
+    // Only a new key for the same account sign-in is followed.
+    return;
+  }
+  KOREADER_STORE.setCredentials(server->username, server->password);
+  KOREADER_STORE.saveToFile();
+  LOG_INF("NK", "Reading sync uses the NovelKite account");
 }
 
 std::string novelkite::readerReport() {

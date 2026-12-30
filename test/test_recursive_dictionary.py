@@ -581,6 +581,7 @@ class Dictionary {
   enum class LookupResult { Found, NotFound, LowMemory, Decompress, ReadError };
   struct LookupSession {};
   static constexpr uint32_t MAX_DEFINITION_BYTES = 64 * 1024;
+  uint32_t entryByteLimit = MAX_DEFINITION_BYTES;
   bool hasSyn = false;
   bool htmlDefinitions = false;
   unsigned searches = 0;

@@ -15,6 +15,7 @@
 #include "NovelKiteAccount.h"
 #include "OpdsServerStore.h"
 #include "PhotoSyncPlan.h"
+#include "SleepDeadline.h"
 #include "network/HttpDownloader.h"
 #include "util/BookCacheUtils.h"
 
@@ -170,10 +171,10 @@ void photosync::noteAttempt() {
   saveState(state);
 }
 
-void photosync::refresh() {
+void photosync::refresh(const SleepDeadline& deadline) {
   const OpdsServer* server = novelkite::account();
   const int64_t now = trustedtime::trustedNow();
-  if (!server || now <= 0) return;
+  if (!server || now <= 0 || deadline.passed()) return;
   std::map<std::string, std::string> owned;
   if (!loadOwned(owned)) {
     LOG_ERR("PHO", "Photo list on the card can't be read; not syncing");
@@ -182,7 +183,9 @@ void photosync::refresh() {
 
   const unsigned long started = millis();
   bool cancel = false;
-  const auto watch = [&cancel, started](size_t, size_t) { cancel = millis() - started > SYNC_BUDGET_MS; };
+  const auto watch = [&cancel, started, &deadline](size_t, size_t) {
+    cancel = millis() - started > SYNC_BUDGET_MS || deadline.passed();
+  };
   std::vector<Remote> remote;
   if (!fetchList(*server, watch, &cancel, remote)) return;
 
@@ -201,7 +204,7 @@ void photosync::refresh() {
     }
     // A file deleted on the card is downloaded again.
     const bool have = step.kind == Step::Move && Storage.exists(step.from.c_str());
-    if (!have && (stopped || millis() - started > SYNC_BUDGET_MS || !heapForTls())) {
+    if (!have && (stopped || millis() - started > SYNC_BUDGET_MS || deadline.passed() || !heapForTls())) {
       stopped = true;
       // Sooner only when downloads are getting through; otherwise the normal two hours.
       state.more = downloaded > 0;

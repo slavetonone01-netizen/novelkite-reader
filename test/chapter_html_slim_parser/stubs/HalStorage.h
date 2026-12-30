@@ -3,10 +3,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace HalFileTest {
 inline bool failNextWrite = false;
 inline bool failNextClose = false;
+// Benchmark counters: every write() call and every seek(), as an SD driver sees them.
+inline size_t writeCalls = 0;
+inline size_t seekCalls = 0;
+inline std::vector<size_t>* writeSizes = nullptr;  // when set, logs each write() size
 }  // namespace HalFileTest
 
 constexpr int O_WRITE = 1;
@@ -30,6 +35,8 @@ class HalFile {
   int read() { return file_ ? std::fgetc(file_) : -1; }
   size_t read(void* buffer, size_t count) { return file_ ? std::fread(buffer, 1, count, file_) : 0; }
   size_t write(const void* buffer, size_t count) {
+    ++HalFileTest::writeCalls;
+    if (HalFileTest::writeSizes) HalFileTest::writeSizes->push_back(count);
     if (HalFileTest::failNextWrite) {
       HalFileTest::failNextWrite = false;
       return 0;
@@ -41,7 +48,10 @@ class HalFile {
   }
   size_t write(uint8_t byte) { return write(&byte, 1); }
   bool flush() { return file_ && std::fflush(file_) == 0; }
-  bool seek(size_t pos) { return file_ && std::fseek(file_, static_cast<long>(pos), SEEK_SET) == 0; }
+  bool seek(size_t pos) {
+    ++HalFileTest::seekCalls;
+    return file_ && std::fseek(file_, static_cast<long>(pos), SEEK_SET) == 0;
+  }
   bool seekCur(size_t offset) { return file_ && std::fseek(file_, static_cast<long>(offset), SEEK_CUR) == 0; }
   bool close() {
     if (!file_) return false;

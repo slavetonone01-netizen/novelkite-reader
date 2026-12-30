@@ -4,6 +4,11 @@
 
 #include "Utf8ComposeTable.h"
 
+// Experiment: -DCHAPTER_BUILD_O2 builds this hot chapter-build code for speed.
+#ifdef CHAPTER_BUILD_O2
+#pragma GCC optimize("O2")
+#endif
+
 namespace {
 // Look up canonical composition, including algorithmic Hangul LV / LVT pairs.
 uint32_t utf8ComposePair(const uint32_t base, const uint32_t mark) {
@@ -205,14 +210,4 @@ int utf8SafeTruncateBuffer(const char* buf, int len) {
     return leadPos;
   }
   return len;
-}
-
-size_t utf8RemoveLastChar(std::string& str) {
-  if (str.empty()) return 0;
-  size_t pos = str.size() - 1;
-  while (pos > 0 && (static_cast<unsigned char>(str[pos]) & 0xC0) == 0x80) {
-    --pos;
-  }
-  str.resize(pos);
-  return pos;
 }

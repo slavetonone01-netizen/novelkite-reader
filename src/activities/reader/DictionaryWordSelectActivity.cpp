@@ -8,7 +8,9 @@
 
 #include "CrossPointSettings.h"
 #include "DictionaryDefinitionActivity.h"
+#include "EpubReaderUtils.h"
 #include "components/UITheme.h"
+#include "util/WordLookup.h"
 
 namespace {
 
@@ -35,7 +37,8 @@ void DictionaryWordSelectActivity::performLookup() {
   }
   if (!dictOpenAttempted) {
     dictOpenAttempted = true;
-    dictOpenOk = dict.open(SETTINGS.dictionaryName);
+    // The word panel may have found this word in another dictionary or as another form.
+    dictOpenOk = dict.open(wordLookup::dictionaryFor(lookupText));
     // needsIndex() opens and validates the .qidx sidecar, so ask it once per
     // open rather than once per word: the answer only changes when we build
     // the sidecar ourselves, which is handled below.
@@ -57,7 +60,10 @@ void DictionaryWordSelectActivity::performLookup() {
   std::string definition;
   std::string headword;
   Dictionary::LookupResult result = Dictionary::LookupResult::NotFound;
-  const bool found = ok && dict.lookup(lookupText.c_str(), definition, headword, &result);
+  const bool found = ok && dict.lookup(wordLookup::formFor(lookupText), definition, headword, &result);
+  // The panel's hit is a hint for this one lookup only.
+  const bool panelRecorded = wordLookup::recorded(lookupText);
+  wordLookup::forget();
 
   if (found) {
     {
@@ -65,7 +71,8 @@ void DictionaryWordSelectActivity::performLookup() {
       popup = Popup::None;
       page.reset();
     }
-    if (SETTINGS.vocabularyHistoryEnabled &&
+    // The word panel already saved this lookup when it found the word.
+    if (SETTINGS.vocabularyHistoryEnabled && !panelRecorded &&
         !VocabularyStore::append(vocabulary, lookupText, headword, definition, dict.definitionsAreHtml())) {
       LOG_ERR("VOCAB", "Could not save successful dictionary lookup");
     }
@@ -150,7 +157,7 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
   auto scope = fcm->createPrewarmScope();
   if (page) page->render(renderer, fontId, marginLeft, marginTop);
   scope.endScanAndPrewarm();
-  if (page) page->render(renderer, fontId, marginLeft, marginTop);
+  if (page) EpubReaderUtils::renderPage(renderer, *page, fontId, marginLeft, marginTop);
 
   if (popup != Popup::None) {
     GUI.drawPopup(renderer, I18N.get(popupMsg));

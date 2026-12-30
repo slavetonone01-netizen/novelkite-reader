@@ -1,5 +1,6 @@
 #pragma once
 
+#include <BoardConfig.h>
 #include <Epub.h>
 #include <Epub/FootnoteEntry.h>
 #include <Epub/PageLink.h>
@@ -53,6 +54,7 @@ class EpubReaderActivity final : public ReaderActivity {
   bool automaticPageTurnActive = false;
   bool showBookmarkMessage = false;
   bool showDictionaryMessage = false;
+  bool dictionaryDownloading = false;  // the NovelKite dictionary is still on its way
   unsigned long dictionaryMessageTime = 0UL;
   bool showFontDamagedMessage = false;
   unsigned long fontDamagedMessageTime = 0UL;
@@ -65,11 +67,37 @@ class EpubReaderActivity final : public ReaderActivity {
   int idlePrewarmOffset = 0;
   bool idlePrewarmBackward = false;
   unsigned long lastRenderCompleteMs = 0;
+
+  // The page a turn is most likely to land on, rendered into PSRAM
+  // while the panel runs the current turn's waveform. Trusted only by the
+  // render that directly follows a page turn, so anything else that repaints
+  // the page (menus, clippings, settings) drops it.
+  struct PagePrerender {
+    HalMemory::PsramBuffer bw;
+    size_t planeBytes = 0;
+    bool valid = false;
+    int page = -1;
+    uint16_t pageCount = 0;  // highlights saved without text offsets match on the chapter's page count
+  };
+  PagePrerender pagePrerender;
+  // Boards with a panel driver that can leave the waveform time free; false
+  // folds the prerender code out of the build.
+  static constexpr bool PRERENDER_BUILT = FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_X4CLASSIC;
+  // Direction (+1 or -1) of the page turn that the next render follows; 0 for
+  // any other repaint, such as a jump. A turn into another chapter reloads the
+  // chapter, so only a turn inside the chapter can use the prerendered page.
+  int8_t pendingTurnDirection = 0;
+  bool ensurePrerenderBuffer(size_t planeBytes);
+  void prerenderAdjacentPage(int fontId, int marginLeft, int marginTop, int direction, uint8_t* lsb, uint8_t* msb);
   bool bookmarkRemoved = false;
   std::vector<BookmarkEntry> cachedBookmarks;
   bool recentsEntryRemoved = false;
   unsigned long bookmarkMessageTime = 0UL;
   bool pendingReadFolderMove = false;
+  // Latched when a plugin replaced the end-of-book screen: the handoff steps back
+  // off the end state, so this keeps the finished-book handling committed instead
+  // of letting the step-back undo it.
+  bool bookFinished = false;
 
   // Toolbar reader menu (SETTINGS.readerMenuStyle == READER_MENU_TOOLBAR): drawn
   // over the page instead of pushing the full-screen list menu. Select opens the
@@ -140,15 +168,20 @@ class EpubReaderActivity final : public ReaderActivity {
   uint16_t buildViewportHeight = 0;
   bool partialRebuildStartFailed = false;
 
+  // Where the book opened, on page 0, when no saved position was read. -1 once one is read or saved.
+  int fallbackSpineIndex = -1;
   int lastSavedSpineIndex = -1;
   int lastSavedPage = -1;
   int lastSavedPageCount = -1;
+  // The last save was the end-of-book position.
+  bool lastSavedAtEnd = false;
   // Chapter title shown in the status bar, cached per spine item.
   mutable int statusTitleSpine = -1;
   mutable std::string statusTitle;
 
   static constexpr int BUILD_PAGES_PER_CHUNK = 8;
-  static constexpr int BACKGROUND_BUILD_PAGES_PER_TICK = 2;
+  // Each main-loop pass between steps costs about 4 ms on the C3; a press still ends a step early.
+  static constexpr int BACKGROUND_BUILD_PAGES_PER_TICK = 4;
   static constexpr size_t BACKGROUND_BUILD_MIN_FREE_HEAP = 32 * 1024;
   static constexpr size_t BACKGROUND_BUILD_MIN_MAX_ALLOC = 16 * 1024;
   // Requires the render lock; heap admission is checked separately by the build tick.
@@ -194,8 +227,21 @@ class EpubReaderActivity final : public ReaderActivity {
   ChapterPosition chapterPosition() const;
   int bookPercentFor(const ChapterPosition& position) const;
   void openReaderMenu();
+  // reopenMenu: return to the reader menu on exit, else repaint the page.
+  void openTextSettings(bool reopenMenu);
+  void openBookmarks(bool reopenMenuOnCancel);
+#if FREEINK_CAP_TOUCH
+  bool onTapZoneAction(tap_zones::Action action) override;
+#endif
   // Toolbar reader menu (see Overlay above).
   bool usesToolbarMenu() const;
+  // The toolbar and its panels are UI drawn over the page: on a gray-UI panel
+  // their frames go out as 16-level images like any other screen's. Begun when
+  // the chrome is painted, ended once that paint has been pushed.
+  bool overlayGrayFrame = false;
+  // The page on screen went out with a grayscale pass (images or AA text).
+  bool pageShownWithGrays = false;
+  void endOverlayGrayFrame();
   void openOverlay(Overlay target);
   void closeOverlayToPage();
   void discardOverlayPage();
@@ -208,6 +254,9 @@ class EpubReaderActivity final : public ReaderActivity {
   void showTextRowPopup(int row);
   // Persist + re-paginate + re-render under the open panel (live preview).
   void applyTextSettingLive();
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  void stepFontSize(int direction);
+#endif
   void paintOverlayPopup();
   // Persist the reader text settings, (re)load the selected SD font, and
   // re-paginate the current chapter so changes apply without re-opening the book.
@@ -225,9 +274,19 @@ class EpubReaderActivity final : public ReaderActivity {
   void startClipSelection(int initialX = -1, int initialY = -1,
                           ClipSelectionActivity::Mode mode = ClipSelectionActivity::Mode::Clip);
   int clippingAtPoint(const Page& page, int x, int y) const;
+  // Book details for the vocabulary history; the caller sets page and startOffset.
+  VocabularyContext bookVocabulary(std::string title, std::string author, std::string chapter, uint16_t spineIndex);
   void openClippings();
+  // Keyboard, then the search; picking a hit jumps to it.
+  void openBookSearch();
+  // Search for a word picked on the page, without the keyboard; Back returns to the page.
+  void searchBookFor(const std::string& word);
+  void releaseSectionForSearch();
+  void runBookSearch(bool backToMenu);
+  std::string lastSearchQuery;  // offered again the next time the keyboard opens
+  static constexpr size_t BOOK_SEARCH_MAX_QUERY = 48;
   void applyProgressChange(const ProgressChangeResult& progress);
-  bool launchKOReaderSync();
+  bool launchKOReaderSync(bool onWake = false);
   unsigned long confirmLongPressThreshold() const;
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);
   void loadCachedBookmarks();
@@ -239,7 +298,8 @@ class EpubReaderActivity final : public ReaderActivity {
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft);
-  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft) const;
+  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft,
+                              int pageIndex = -1) const;
   void renderStatusBar() const;
   void applyOrientation(uint8_t orientation);
   void applyInitialOrientation() override;
@@ -267,6 +327,10 @@ class EpubReaderActivity final : public ReaderActivity {
   std::string getBookThumbBmpPath() const override { return epub ? epub->getThumbBmpPath() : ""; }
   int getProgressBasisPoints() const override;
   uint16_t renderedPageWords() const override { return currentPageWords; }
+  // On the book's last page, with its chapter fully laid out (a partial layout's page total is an estimate).
+  bool onLastPageOfBook() const;
+  // The book percent at the end of the current page: as the status bar and toolbar show it.
+  int pageEndPercent() const;
   void renderBook() override;
   void onEndOfBookRendered() override;
 
@@ -285,10 +349,13 @@ class EpubReaderActivity final : public ReaderActivity {
   bool remoteShortcut(bool readerMenu) override;
   bool isAtEndOfBook() const override;
   void onReturnFromEndOfBook() override;
+  void onEndOfBookReplaced() override;
 
   bool skipLoopDelay() override;
   // Not under the toolbar menu: its snapshot and chrome are laid out for the current frame.
   bool followsReadingOrientation() const override { return overlay == Overlay::None && !loadFailurePopup.isActive(); }
+  // Auto page turn is reading without input, so it must not trip the sleep timeout.
+  bool preventAutoSleep() override { return automaticPageTurnActive; }
 
   ScreenshotInfo getScreenshotInfo() const override;
   CrossPointPosition getCurrentPosition() const;

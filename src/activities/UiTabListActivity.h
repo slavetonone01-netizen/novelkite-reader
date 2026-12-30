@@ -59,6 +59,8 @@ class UiTabListActivity : public UiListActivity {
   // The shared tab band: theme-driven pill treatment (label-hugging Lyra vs
   // full-slot RoundedRaff), Lyra focused band wash, always-on divider.
   void buildTabBar(UiScreen& screen);
+  // Last chance to change the tab bar layout before it is drawn in `barWidth`.
+  virtual void adjustTabBar(UiScreen&, freeink::ui::TabBarProps&, int /*barWidth*/) {}
   // Ring-aware counterpart of syncListViewport: measures rows, applies the
   // one-shot follow to the remembered row, clamps, and writes
   // props.selectedIndex = ring - 1.

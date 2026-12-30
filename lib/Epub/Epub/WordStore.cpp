@@ -3,6 +3,11 @@
 #include <Logging.h>
 #include <MemoryManager.h>
 
+// Experiment: -DCHAPTER_BUILD_O2 builds this hot chapter-build code for speed.
+#ifdef CHAPTER_BUILD_O2
+#pragma GCC optimize("O2")
+#endif
+
 namespace {
 // Extra bytes beyond the failed request when asking the SDK memory manager to
 // evict caches: leaves room for the parallel-array growth and TextBlock arena

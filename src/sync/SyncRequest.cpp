@@ -66,6 +66,10 @@ bool SyncRequest::sendBody(const std::string& url, const size_t length, JsonDocu
 
 bool SyncRequest::transfer(const std::string& url, const char* method, const size_t payloadSize, JsonDocument& doc) {
   doc.clear();
+  if (stopRequested()) {
+    LOG_INF("SYNC", "Request skipped: sync stopped");
+    return false;
+  }
   if (!http->begin(url)) {
     LOG_ERR("SYNC", "Invalid sync URL");
     return false;
@@ -82,13 +86,15 @@ bool SyncRequest::transfer(const std::string& url, const char* method, const siz
   if (!customAuthorization) http->addHeader("Authorization", KOREADER_STORE.getBasicAuthorization());
   http->addHeader("Content-Type", "application/json");
   size_t received = 0;
-  const int status = http->sendRequest(method, reinterpret_cast<const uint8_t*>(buffer), payloadSize,
-                                       [&](const uint8_t* data, const size_t length) {
-                                         if (length >= BUFFER_SIZE - received) return false;
-                                         memcpy(buffer + received, data, length);
-                                         received += length;
-                                         return true;
-                                       });
+  const int status = http->sendRequest(
+      method, reinterpret_cast<const uint8_t*>(buffer), payloadSize,
+      [&](const uint8_t* data, const size_t length) {
+        if (length >= BUFFER_SIZE - received) return false;
+        memcpy(buffer + received, data, length);
+        received += length;
+        return true;
+      },
+      stopCheck ? freeink::SecureHttpClient::AbortCallback(stopRequested) : nullptr);
   if (status != 200 || !http->responseComplete()) {
     LOG_ERR("SYNC", "HTTP %d (complete=%d)", status, http->responseComplete());
     return false;

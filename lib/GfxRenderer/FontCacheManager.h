@@ -29,12 +29,13 @@ class FontCacheManager {
     releaseCb_ = cb;
     releaseCtx_ = ctx;
   }
-  void releaseSdFontCaches();
+  // keepAdvanceTables keeps the SD fonts' advance tables, so the next layout pass
+  // does not read every glyph advance from the SD card again.
+  void releaseSdFontCaches(bool keepAdvanceTables = false);
   bool prewarmCache(int fontId, const char* utf8Text, uint8_t styleMask = 0x0F, bool accumulate = true);
   // Recommended lookahead depth for idle prewarming. TTF fonts on PSRAM
   // accumulate glyphs across multiple pages; single-page SD fonts use 1.
   int getIdleLookaheadPages(int fontId) const;
-  void resetStats();
 
   // Scan-mode API: called by GfxRenderer::drawText() during scan pass
   bool isScanning() const;

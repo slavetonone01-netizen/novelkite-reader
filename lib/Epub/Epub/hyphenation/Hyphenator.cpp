@@ -27,6 +27,13 @@ static constexpr Iso639Mapping kIso639Mappings[] = {{"eng", "en"}, {"fra", "fr"}
                                                     {"ger", "de"}, {"rus", "ru"}, {"spa", "es"}, {"ita", "it"},
                                                     {"ukr", "uk"}, {"swe", "sv"}, {"fin", "fi"}};
 
+// NovelKite: codes for the languages this fork adds, and languages that share a pattern set.
+static constexpr Iso639Mapping kNovelKiteMappings[] = {
+    {"dan", "da"}, {"cat", "ca"}, {"hrv", "hr"}, {"slv", "sl"}, {"lit", "lt"}, {"tur", "tr"},
+    {"bul", "bg"}, {"bel", "be"}, {"nld", "nl"}, {"dut", "nl"}, {"ces", "cs"}, {"cze", "cs"},
+    {"slk", "sk"}, {"slo", "sk"}, {"hun", "hu"}, {"nor", "no"}, {"nob", "no"}, {"nno", "no"},
+    {"nb", "no"},  {"nn", "no"},  {"bs", "hr"},  {"bos", "hr"}};
+
 // Maps a BCP-47 or ISO 639-2 language tag to a language-specific hyphenator.
 const LanguageHyphenator* hyphenatorForLanguage(const std::string& langTag) {
   if (langTag.empty()) return nullptr;
@@ -43,6 +50,12 @@ const LanguageHyphenator* hyphenatorForLanguage(const std::string& langTag) {
 
   // Normalize ISO 639-2 three-letter codes to two-letter equivalents.
   for (const auto& mapping : kIso639Mappings) {
+    if (primary == mapping.iso639_2) {
+      primary = mapping.iso639_1;
+      break;
+    }
+  }
+  for (const auto& mapping : kNovelKiteMappings) {
     if (primary == mapping.iso639_2) {
       primary = mapping.iso639_1;
       break;

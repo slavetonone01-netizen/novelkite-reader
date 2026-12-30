@@ -8,14 +8,18 @@ class HalFile;
 
 class SleepActivity final : public Activity {
  public:
+  // Runs its own grayscale passes over a full-screen image.
+  bool wantsGrayFrame() const override { return false; }
   explicit SleepActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, bool fromTimeout = false)
       : Activity("Sleep", renderer, mappedInput), fromTimeout(fromTimeout) {}
   void onEnter() override;
+  mutable bool drewGray16Image = false;
 
  private:
   void renderDefaultSleepScreen() const;
   void renderNovelKiteSleepScreen() const;
   void renderReadingStatsSleepScreen() const;
+  void renderHighlightSleepScreen() const;
   void renderCustomSleepScreen() const;
   bool renderCustomSleepBmp(const std::string& path) const;
   void renderCoverSleepScreen() const;

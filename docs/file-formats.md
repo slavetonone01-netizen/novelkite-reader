@@ -91,6 +91,44 @@ if (parsedSize != fileSize) {
 
 ## `section.bin`
 
+### Version 86
+
+Binary layout unchanged. Rebuilds cached chapters so books in the newly
+hyphenated languages (Danish, Catalan, Croatian, Slovenian, Lithuanian, Turkish,
+Bulgarian, Belarusian, and those read from `/hyphenation/<lang>.bin`) are laid
+out with hyphenation.
+
+### Version 85
+
+Binary layout unchanged. Image sizes change: an image without CSS size, or with a
+CSS `px`/`pt` size, shows at twice its pixel size, then fits the text width and the
+page. Images at most 2 em tall and images after text in the same paragraph keep
+their pixel size. Old `.pxc` image caches are decoded again because their stored
+size no longer matches.
+Clipping layout signatures also change, so old clippings without a source
+offset range stay in the clipping list but are no longer highlighted.
+
+### Version 84
+
+Binary layout unchanged from Version 77. Invalidates cached completed and partial section anchor maps
+so inline, block-boundary, and carried-line anchors rebuild with exact rendered page numbers.
+
+### Version 83
+
+Binary layout unchanged. TextBlock flags bit `0x04` marks text of an HTML `h1`–`h6`
+heading, so reading guidelines can skip it. Blocks nested in a heading now also stay
+on the page with the text after it, and a table cell line stores the distance from its
+cell to the right edge of the text area in `marginRight`. Version 82 was used only in development builds.
+
+### Version 81
+
+Binary layout unchanged. Arabic ae (U+06D5) uses its final form, which changes the
+stored text measurements.
+
+### Version 80
+
+Small caps measure with a smaller font size when one exists.
+
 ### Version 79
 
 Binary layout unchanged from Version 77. Invalidates cached line breaks where closing punctuation followed an explicit hyphen or em dash so those sections re-paginate with the punctuation kept attached.
@@ -446,14 +484,15 @@ superscript, and subscript. The format also includes:
   on-disk order mirrors the in-RAM arena so the firmware reads a whole block
   payload with a single allocation and a single SD read
 
-ImHex pattern:
+ImHex pattern for completed Sections. This pattern accepts version 83 only and
+rejects partial Sections marked `0xC7`.
 
 ```c++
 import std.mem;
 import std.string;
 import std.core;
 
-#define EXPECTED_VERSION 74
+#define EXPECTED_VERSION 83
 #define MAX_STRING_LENGTH 65535
 #define FOOTNOTE_NUMBER_LEN 32
 #define FOOTNOTE_HREF_LEN 256
@@ -487,6 +526,7 @@ enum WordStyle : u8 {
     STRIKETHROUGH = 8,
     SUP = 16,
     SUB = 32,
+    RUBY_CONTINUE = 64,  // follower word in a ruby group
     DISCRETIONARY_HYPHEN = 128  // trailing hyphen inserted by line breaking
 };
 
@@ -519,7 +559,7 @@ struct BlockStyle {
 
 struct TextBlock {
     u16 wordCount;
-    u8 flags [[comment("Bit 0: focus split arrays present. Bit 1: display text present (v74)")]];
+    u8 flags [[comment("Bit 0: focus split arrays present. Bit 1: display text present (v74). Bit 2: HTML heading (v83)")]];
     u16 textBytes [[comment("Total size of text[], including one NUL per word")]];
     u16 paragraphStartWord [[comment("Visual index of the paragraph's first logical word, 0xFFFF = continuation line")]];
     if ((flags & 2) != 0) {
@@ -546,6 +586,7 @@ struct TextBlock {
         }
     }
 
+    String rubyText[wordCount];
     BlockStyle blockStyle;
     u8 hasWordFonts;
     if (hasWordFonts != 0) {
@@ -626,12 +667,22 @@ struct FootnoteEntry {
     char href[FOOTNOTE_HREF_LEN];
 };
 
+struct PageLink {
+    char href[FOOTNOTE_HREF_LEN];
+    s16 x;
+    s16 y;
+    s16 width;
+    s16 height;
+};
+
 struct Page {
     u16 elementCount;
     PageElement elements[elementCount] [[inline]];
 
     u16 footnoteCount;
     FootnoteEntry footnotes[footnoteCount];
+    u16 linkCount;
+    PageLink links[linkCount];
 };
 
 struct AnchorEntry {
@@ -668,6 +719,7 @@ struct SectionBin {
     bool focusReadingEnabled;
     s8 characterSpacing;
     u8 wordSpacingPercent;
+    u8 publisherFonts; // 0 off, 1 ignore body font, 2 all
 
     u16 pageCount;
     u32 pageLutOffset;
@@ -705,9 +757,9 @@ struct SectionBin {
 SectionBin section @ 0x00;
 
 u32 fileSize = std::mem::size();
-u32 parsedSize = $;
+u32 parsedSize = section.visibleTextLutOffset + section.pageCount * 4;
 if (parsedSize != fileSize) {
-    std::warning(std::format("Unparsed data detected: {} bytes remaining at offset 0x{:X}", fileSize - parsedSize, parsedSize));
+    std::warning(std::format("Section end mismatch: expected 0x{:X}, file size 0x{:X}", parsedSize, fileSize));
 }
 ```
 
@@ -921,6 +973,10 @@ together. The stored source path is informational and is refreshed on the next
 save; the current file path selects the store. Local book deletion cleans up all
 of these sidecars but preserves the independent `My Clippings.txt` export.
 
+The Highlight sleep screen (`src/clippings/SleepHighlight.cpp`) reads these
+stores directly, without `ClippingStore`. A format change must update it too;
+`test/sleep_highlight` writes stores with `ClippingStore` and reads them back.
+
 ## Reading Stats
 
 `/.crosspoint/stats.bin` holds the totals shown on the Reading Stats screen
@@ -977,3 +1033,98 @@ finished once. After 256 finishes the oldest entry is reused.
 Version rule: any change to the size or meaning of a field needs a new version number;
 the firmware sets aside as `stats.bad` any version it does not read (newer ones, and older
 ones it has no upgrade for). Firmware that reads only version 1 sets a version 2 file aside.
+
+## Shelves
+
+`/.crosspoint/shelves.jsonl` holds each book's favorite flag and read status
+(`lib/Shelves/ShelfStore.cpp`). It is UTF-8 text with one JSON object per line,
+so the firmware reads it a line at a time and a sync client can parse it with any
+JSON library. The firmware writes `shelves.tmp` and replaces the file with
+`HalStorage::replaceFile`; after a power cut only `shelves.jsonl.bak` may exist,
+and the reader uses that copy. A read error leaves the file unchanged.
+
+The first line is the header:
+
+```json
+{"format":"novelkite-shelves","version":1}
+```
+
+Each further line is one book:
+
+```json
+{"path":"/Books/Dune.epub","size":812345,"doc":"5d41402abc4b2a76b9719d911017c592","status":"finished","statusUpdated":1767000000,"favorite":true,"favoriteUpdated":1766000000}
+```
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `path` | string | full SD path; the book's key on this device |
+| `size` | integer | file size when last seen; finds a copy moved on a computer |
+| `doc` | string, optional | cross-device book id: the KOReader partial MD5 of the file, the binary id the reading sync uses (`KOReaderDocumentId::calculate`) |
+| `docSize` | integer, optional | file size when `doc` was last computed, also after a failed attempt; the id is computed again only when the size differs |
+| `status` | string | `none`, `want`, `reading` or `finished` |
+| `statusUpdated` | integer | Unix seconds when `status` last changed; `0` when the clock was not set |
+| `favorite` | boolean | on the Favorites shelf |
+| `favoriteUpdated` | integer | Unix seconds when `favorite` last changed; `0` when the clock was not set |
+| `missing` | boolean, optional | written as `true` when a full Library search found no file for the entry; device-local |
+
+The two timestamps let a sync merge each field on its own: the newer change
+wins per field. `path` is local to one card; `doc` identifies the book across
+devices. The firmware fills `doc` when it marks a book or records a reading
+session and `docSize` differs from the file size. A change with an unknown
+size keeps the stored one. A line from early development builds with a single
+`updated` key reads it into both timestamps.
+
+Rules for writers:
+
+- One line per path. The firmware removes a book's lines and appends the
+  changed one, so the file is in the order books were last changed. A reader
+  that finds the same path twice uses the last line; the Library lists shelves
+  that way, and the next device change to that book merges its lines into one.
+- Clearing a book writes `"status":"none","favorite":false` rather than removing
+  the line, so a sync can tell a cleared book from one never marked.
+- Unknown keys and unknown status names are allowed. The firmware keeps every
+  line it does not change byte for byte, so a newer field survives; a line it
+  changes is rewritten with the keys above only. An unknown status reads as `none`.
+- A header with a higher `version` makes the firmware read the file but never
+  write it.
+
+Renaming or moving a book or folder on the device (file browser, web page,
+WebDAV, the move to `/Read`) rewrites the affected paths without changing the
+timestamps. A line already at the destination is dropped, also when the source
+has no line: the target was a file since gone, or it has just been overwritten
+(WebDAV Overwrite). A book whose file changed size at the same path stays on
+its shelves, and the listing stores the new size. When the Library lists a
+shelf and a book is not at its stored path, a book with the same file name and
+size elsewhere takes over the entry (at most 16 per listing); an entry already
+at that path is merged with it field by field. A book not found by size and
+path is searched for by path alone over the whole index; if that search finds
+nothing, the entry is marked `missing` and later listings skip the search for
+it. It is still listed again when a file of its stored size appears at its
+path, and any change to the entry clears the mark.
+
+## Series cache
+
+`/.crosspoint/series.bin` caches the series name and position of every Library
+book (`lib/Shelves/SeriesCache.cpp`), read from the EPUB package: `calibre:series`
+and `calibre:series_index`, or an EPUB 3 `belongs-to-collection` with
+`collection-type` `series` and `group-position`. It is derived data; deleting it
+only causes a rescan. It is written to `series.tmp` and moved into place with
+`HalStorage::replaceFile`, and only when it differs from the index.
+
+Little-endian. A 16-byte header: magic `NKSE`, `uint16` version `1`, `uint16`
+reserved, `uint32` record count, `uint32` reserved. The count equals the Library
+index's book count, and record *n* describes index record *n*. Each record:
+
+| Size | Field |
+| --- | --- |
+| 8 | path hash (the index's FNV-1a 64-bit hash of the full path) |
+| 4 | file size |
+| 1 | state: 0 no series, 1 series, 2 not read yet |
+
+A state 1 record continues with a `float32` position (NaN when the book gives
+none), a `uint8` name length and the series name in UTF-8 (at most 255 bytes).
+State 2 marks books skipped when the user stopped a scan; the next update reads
+them. On an update, a record whose path hash and size match the new index is
+copied; other EPUBs are parsed again. A listing holds at most 256 distinct series names on
+ESP32-C3 builds and 1,024 on ESP32-S3 builds; books of further series are not
+listed.

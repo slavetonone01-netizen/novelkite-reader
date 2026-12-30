@@ -140,6 +140,11 @@ class Dictionary {
 
   static std::string cleanWord(const char* word);
 
+  // Read at most this many bytes of each entry; a short preview needs only its start.
+  void setEntryByteLimit(uint32_t bytes) {
+    entryByteLimit = bytes < MAX_DEFINITION_BYTES ? bytes : MAX_DEFINITION_BYTES;
+  }
+
   static constexpr uint32_t MAX_DEFINITION_BYTES = 64 * 1024;
 
  private:
@@ -247,6 +252,7 @@ class Dictionary {
   bool hasSyn = false;  // a <stem>.syn synonym index exists next to the .idx
   bool htmlDefinitions = false;
   bool inlineTypes = false;
+  uint32_t entryByteLimit = MAX_DEFINITION_BYTES;
 
   // The entry list of the current lookup. Allocated once when the dictionary
   // opens and reused by every lookup, so a lookup never allocates a container.

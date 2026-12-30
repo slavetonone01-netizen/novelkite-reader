@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "LibraryShelves.h"
 #include "RecentBooksStore.h"
 #include "activities/UiTabListActivity.h"
 #include "components/OptionPopup.h"
@@ -43,7 +44,9 @@ class LibraryListActivity final : public UiTabListActivity {
   void activateIndex(int index) override;
   void onRowLongPress(int index) override;
 #if FREEINK_CAP_TOUCH
-  bool canSwipeDelete(int index) const override { return !groupsCollapsed && index >= 0 && index < listCount(); }
+  bool canSwipeDelete(int index) const override {
+    return !groupsCollapsed && !shelfListShown() && index >= 0 && index < listCount();
+  }
   void swipeDelete(int index) override;
 #endif
   int tabCount() const override;
@@ -58,6 +61,8 @@ class LibraryListActivity final : public UiTabListActivity {
   // The FreeInkUI header owns both the title and search touch target.
   void drawChrome() override {}
   void drawFooter() override;
+  // Four tabs: size each to its label (LibraryListActivityShelves.cpp).
+  void adjustTabBar(UiScreen& screen, freeink::ui::TabBarProps& props, int barWidth) override;
   // OptionPopup is a self-contained modal: it owns rendering (and the button
   // hints) whenever it is up.
   void render(RenderLock&& lock) override;
@@ -188,10 +193,11 @@ class LibraryListActivity final : public UiTabListActivity {
   std::vector<std::string> winAuthors;
   std::vector<std::string> winHeaders;
 
-  // Pinned overlay state: per store entry its RecentAsc row (0xFFFF when the
-  // book is not in the index), and the current-direction rows to skip, sorted
+  // Pinned overlay state: visible pins map to store entries and their RecentAsc
+  // rows (0xFFFF when not indexed). Current-direction rows to skip are sorted
   // ascending, so unpinned entries map to sort rows with a <=10-step walk.
   uint16_t pinnedAscRows[RecentBooksStore::MAX_RECENT_BOOKS] = {};
+  uint8_t pinnedStoreIndices[RecentBooksStore::MAX_RECENT_BOOKS] = {};
   uint16_t overlapRows[RecentBooksStore::MAX_RECENT_BOOKS] = {};
   uint8_t pinnedTotal = 0;
   uint8_t overlapCount = 0;
@@ -202,4 +208,25 @@ class LibraryListActivity final : public UiTabListActivity {
   // Row options modal (Recent long-press menu); owned here so it outlives the
   // touch event that opened it.
   OptionPopup optionPopup;
+
+  // --- Shelves tab (LibraryListActivityShelves.cpp) ---------------------------
+  // The tab lists the shelves until one is opened; a search shows its results
+  // instead. Shelf rows are index ordinals, so sortOrder stays TitleAsc there.
+  bool shelvesTabActive() const;
+  bool shelfListShown() const;
+  bool shelfBooksShown() const;
+  void openShelf(int shelf);
+  void closeShelf();
+  // Rebuilds the open shelf after a status change, delete, or index rebuild.
+  void refreshShelf();
+  // Long-press menu for a book on the Shelves tab: open / shelves / delete.
+  void showShelfBookOptions(int entry);
+  void showShelfPopup(const std::string& path, const std::string& title);
+  // Series heading and "#3 · Author" subtitle for one Series row.
+  void decorateSeriesRow(int entry, bool firstRow, freeink::ui::ListItem& item, std::string& heading,
+                         std::string& author) const;
+  bool resolveBook(int entry, std::string& path, std::string& title);
+
+  LibraryShelves shelves;
+  int shelfListSelection = 1;
 };

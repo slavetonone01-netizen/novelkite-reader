@@ -17,9 +17,10 @@ struct VocabularyContext {
 
 class VocabularyStore {
  public:
-  static constexpr const char* FILE_PATH = "/Vocabulary.txt";
+  static constexpr const char* FILE_PATH = "/vocabulary.jsonl";
 
   // A failed export must never prevent a successful dictionary lookup.
+  // definitionCut: the caller read only part of the entry, so the record is marked truncated.
   static bool append(const VocabularyContext& context, const std::string& word, const std::string& headword,
-                     const std::string& definition, bool htmlDefinition);
+                     const std::string& definition, bool htmlDefinition, bool definitionCut = false);
 };

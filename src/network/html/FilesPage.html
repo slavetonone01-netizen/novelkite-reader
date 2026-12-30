@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Files - CrossPoint Reader</title>
+  <title>Files - NovelKite</title>
   <style>
     .page-header {
       display: flex;
@@ -1217,7 +1217,7 @@
 
   if (currentPath !== '/') {
     const leaf = currentPath.split('/').filter(Boolean).pop();
-    if (leaf) document.title = leaf + ' - Files - CrossPoint Reader';
+    if (leaf) document.title = leaf + ' - Files - NovelKite';
   }
 
   // Network status monitoring
@@ -2837,6 +2837,11 @@ async function fetchVersion() {
       if (data.device === 'X3' || data.device === 'X4') {
         DETECTED_DEVICE = data.device;
         applyDeviceTarget();
+      } else if (data.device && data.screenWidth > 0 && data.screenHeight > 0) {
+        // No built-in profile: size images for the screen the device reports.
+        DEVICE_PROFILES[data.device] = { width: data.screenWidth, height: data.screenHeight, label: data.device };
+        DETECTED_DEVICE = data.device;
+        applyDeviceTarget();
       }
       return true;
     }
@@ -3196,7 +3201,7 @@ function exportLogToFile(filename = null, isBatch = false) {
   }
   // Extract text from log entries
   const entries = logContainer.querySelectorAll('.log-entry');
-  let logText = `CrossPoint Reader ${crosspointVersion} - EPUB Conversion Log\n`;
+  let logText = `NovelKite ${crosspointVersion} - EPUB Conversion Log\n`;
   logText += `Generated: ${new Date().toLocaleString()}\n`;
   logText += `${'='.repeat(60)}\n\n`;
 
@@ -3355,7 +3360,15 @@ function getWsUrl() {
 // Upload file via WebSocket (faster, binary protocol)
 function uploadFileWebSocket(file, onProgress, onComplete, onError) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(getWsUrl());
+    let ws;
+    try {
+      ws = new WebSocket(getWsUrl());
+    } catch (err) {
+      // A browser refuses ws:// from an HTTPS page; the caller then uploads over HTTP.
+      console.error('[WS] Could not open:', err);
+      reject(new Error('WebSocket connection failed'));
+      return;
+    }
     currentUploadWs = ws;
     let uploadStarted = false;
     let sendingChunks = false;
@@ -3766,11 +3779,6 @@ async function uploadFile() {
     } catch (error) {
       if (operationCancelled) { if (uploadGeneration === myGeneration) restoreAfterCancel(); return; }
       console.error('Upload error:', error);
-      // Log upload error if conversion succeeded but upload failed
-      if (conversionSucceeded) {
-        logError(`Upload failed: ${error.message}`);
-      }
-
       if (useWebSocket && error.message === 'WebSocket connection failed') {
         // Fall back to HTTP for all subsequent uploads
         console.log('WebSocket failed, falling back to HTTP');
@@ -3780,9 +3788,18 @@ async function uploadFile() {
           await uploadFileHTTP(file, onProgress, null, null);
           onComplete();
         } catch (httpError) {
+          if (operationCancelled) { if (uploadGeneration === myGeneration) restoreAfterCancel(); return; }
+          // Log upload error if conversion succeeded but upload failed
+          if (conversionSucceeded) {
+            logError(`Upload failed: ${httpError.message}`);
+          }
           onError(httpError.message);
         }
       } else {
+        // Log upload error if conversion succeeded but upload failed
+        if (conversionSucceeded) {
+          logError(`Upload failed: ${error.message}`);
+        }
         onError(error.message);
       }
     }

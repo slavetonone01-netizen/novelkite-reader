@@ -1,0 +1,4 @@
+add_executable(SectorWriteBufferTest SectorWriteBufferTest.cpp)
+target_include_directories(SectorWriteBufferTest PRIVATE ${REPO_ROOT}/lib/hal)
+target_link_libraries(SectorWriteBufferTest PRIVATE crosspoint_test_common GTest::gtest_main)
+gtest_discover_tests(SectorWriteBufferTest)

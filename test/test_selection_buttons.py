@@ -141,6 +141,10 @@ struct ClipSelectionActivity {
   Popup actionPopup;
   Input mappedInput;
   int cancellations = 0;
+  struct {
+    bool lookupPending() const { return false; }
+  } wordPanel;
+  void runPanelLookup() {}
   void requestUpdate() {}
   void cancel() { ++cancellations; }
   void loopButtons() {

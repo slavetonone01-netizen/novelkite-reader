@@ -27,3 +27,11 @@ process pl
 process pt
 process sv
 process fi
+process da
+process ca
+process hr
+process sl
+process lt
+process tr
+process bg
+process be

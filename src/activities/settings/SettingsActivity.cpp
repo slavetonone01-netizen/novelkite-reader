@@ -21,10 +21,14 @@
 #include "ClockSettingsActivity.h"
 #include "CrossPointSettings.h"
 #include "FontDownloadActivity.h"
+#include "HighlightPreviewActivity.h"
 #include "HomeButtonSettingsActivity.h"
 #include "KOReaderSettingsActivity.h"
 #include "KeyboardLayoutsActivity.h"
 #include "LanguageSelectActivity.h"
+#if CROSSPOINT_DESSEN_APPS
+#include "util/HomeApps.h"
+#endif
 #include "MappedInputManager.h"
 #include "OpdsServerListActivity.h"
 #include "OtaUpdateActivity.h"
@@ -33,7 +37,9 @@
 #include "SettingsList.h"
 #include "SilentRestart.h"
 #include "StatusBarSettingsActivity.h"
+#include "TapZonesSettingsActivity.h"
 #include "TextSettingsActivity.h"
+#include "activities/boot_sleep/PasscodeActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/plugins/PluginCatalogActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
@@ -41,6 +47,7 @@
 #include "components/UIThemeTokens.h"
 #include "components/UiAppHelpers.h"
 #include "fontIds.h"
+#include "util/PasscodeLock.h"
 #include "util/PluginEvents.h"
 
 namespace fui = freeink::ui;
@@ -51,10 +58,22 @@ namespace {
 SettingsSection sectionFor(const SettingInfo& setting);
 
 bool showOnDevice(const SettingInfo& setting) {
+  // Gesture actions live on their own sub-screens (HomeButtonSettingsActivity).
   if (sectionFor(setting) == SettingsSection::End || home_button::isSetting(setting.valuePtr)) return false;
-  if (setting.valuePtr == &CrossPointSettings::fadingFix && !CrossPointSettings::fadingFixSupported()) return false;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (shortcut_button::isSetting(setting.valuePtr)) return false;
+#endif
+  if (setting.valuePtr == &CrossPointSettings::hapticIntensity &&
+      SETTINGS.vibration == CrossPointSettings::VIBRATION_OFF) {
+    return false;
+  }
   // Merged into the Text Settings screen.
   if (setting.category == StrId::STR_CAT_READER && setting.inTextSettings) return false;
+  // Only the Highlight sleep screen uses it.
+  if (setting.valuePtr == &CrossPointSettings::sleepHighlightOrder &&
+      SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::HIGHLIGHT) {
+    return false;
+  }
   // The schedule times only matter while Night Shift is on. The web page
   // keeps them: it does not reload its rows after a save.
   if ((setting.nameId == StrId::STR_NIGHT_SHIFT_START || setting.nameId == StrId::STR_NIGHT_SHIFT_END) &&
@@ -96,8 +115,9 @@ bool belongsToControlsGroup(const SettingInfo& setting, ControlsGroup group) {
       return shared || field == &CrossPointSettings::sideButtonLayout ||
              field == &CrossPointSettings::sideButtonFollowOrientation;
     case ControlsGroup::Touch:
-      return field == &CrossPointSettings::touchReaderControls || field == &CrossPointSettings::pageTurnGesture ||
-             field == &CrossPointSettings::previousPageGesture || field == &CrossPointSettings::showReaderMenu;
+      return field == &CrossPointSettings::touchReaderControls || field == &CrossPointSettings::nextPageSwipe ||
+             field == &CrossPointSettings::prevPageSwipe || field == &CrossPointSettings::menuSwipeUp ||
+             field == &CrossPointSettings::edgeLightSwipes;
     case ControlsGroup::Root:
       return !belongsToControlsGroup(setting, ControlsGroup::Power) &&
              !belongsToControlsGroup(setting, ControlsGroup::Front) &&
@@ -108,7 +128,7 @@ bool belongsToControlsGroup(const SettingInfo& setting, ControlsGroup group) {
 }
 
 // Device-only action rows added per section, beyond the shared list.
-constexpr size_t EXTRA_ROWS_PER_SECTION = 6;
+constexpr size_t EXTRA_ROWS_PER_SECTION = 8;
 }  // namespace
 
 void SettingsActivity::rebuildSettings() {
@@ -138,15 +158,22 @@ void SettingsActivity::rebuildSettings() {
   // Language leads so a user stuck in an unfamiliar language finds it first.
   addAction(SettingsSection::General, StrId::STR_LANGUAGE, SettingAction::Language);
   addAction(SettingsSection::General, StrId::STR_KEYBOARD_LAYOUTS, SettingAction::KeyboardLayouts);
+// NovelKite keeps its own Home (with Get Books by NovelKite): no app may replace it
+// unless a build defines NOVELKITE_CUSTOM_HOME=1.
+#if CROSSPOINT_DESSEN_APPS && NOVELKITE_CUSTOM_HOME
+  addAction(SettingsSection::Display, StrId::STR_HOME_LAUNCHER, SettingAction::HomeApp);
+#endif
   addAction(SettingsSection::Reader, StrId::STR_TEXT_SETTINGS, SettingAction::TextSettings);
   addAction(SettingsSection::Reader, StrId::STR_MANAGE_FONTS, SettingAction::DownloadFonts);
   if (section == SettingsSection::Controls) {
     // Remapping assigns four roles to four distinct physical front keys.
     const bool canRemapFront = !BoardConfig::hasTouch() && BoardConfig::hasHorizontalKeys();
     if (controlsGroup == ControlsGroup::Root) {
+#if FREEINK_CAP_TOUCH
       if (BoardConfig::hasHomeKey()) {
         addAction(section, StrId::STR_HOME_BUTTON, SettingAction::HomeButton);
       }
+#endif
       const auto addGroup = [&](ControlsGroup group, StrId title, SettingAction action) {
         if (std::any_of(all.begin(), all.end(),
                         [&](const SettingInfo& setting) {
@@ -166,6 +193,16 @@ void SettingsActivity::rebuildSettings() {
     } else if (controlsGroup == ControlsGroup::Front && canRemapFront) {
       addAction(section, StrId::STR_REMAP_FRONT_BUTTONS, SettingAction::RemapFrontButtons);
     }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+    if (controlsGroup == ControlsGroup::Side) {
+      addAction(section, StrId::STR_SHORTCUT_BUTTON, SettingAction::ShortcutButton);
+    }
+#endif
+#if FREEINK_CAP_TOUCH
+    if (controlsGroup == ControlsGroup::Touch && BoardConfig::hasTouch()) {
+      addAction(section, StrId::STR_TAP_ZONES, SettingAction::TapZones);
+    }
+#endif
   }
 
   for (auto& setting : all) {
@@ -174,8 +211,12 @@ void SettingsActivity::rebuildSettings() {
       setting.nameId = StrId::STR_PAGE_TURN_LONG_PRESS;
     }
     const bool isUiTheme = setting.nameId == StrId::STR_UI_THEME;
+    const bool isHighlightOrder = setting.valuePtr == &CrossPointSettings::sleepHighlightOrder;
     settings.push_back(std::move(setting));
     if (isUiTheme) addAction(SettingsSection::Display, StrId::STR_UI_FONT, SettingAction::UiFont);
+    if (isHighlightOrder) {
+      addAction(SettingsSection::Display, StrId::STR_SHOW_HIGHLIGHT_NOW, SettingAction::ShowSleepHighlight);
+    }
   }
 
   if (section == SettingsSection::Controls && controlsGroup == ControlsGroup::Front) {
@@ -193,6 +234,10 @@ void SettingsActivity::rebuildSettings() {
   }
 #endif
 
+  // NovelKite Passcode Lock: the code lives in NVS, not in the shared list.
+  addAction(SettingsSection::General, StrId::STR_PASSCODE_LOCK, SettingAction::PasscodeLock);
+  if (passcode::enabled())
+    addAction(SettingsSection::General, StrId::STR_CHANGE_PASSCODE, SettingAction::ChangePasscode);
   // Clock configuration only exists where the RTC probe found hardware.
   if (halClock.isAvailable()) {
     addAction(SettingsSection::General, StrId::STR_CLOCK, SettingAction::ClockSettings);
@@ -402,16 +447,25 @@ void SettingsActivity::toggleSelectedSetting() {
         startActivityForResult(std::move(activity), [this](const ActivityResult&) { requestUpdate(); });
         return;
       }
-      case SettingAction::HomeButton: {
-        // Activities must outlive this call and are owned by the activity stack.
-        auto activity = makeUniqueNoThrow<HomeButtonSettingsActivity>(renderer, mappedInput);
+#if FREEINK_CAP_TOUCH
+      case SettingAction::HomeButton:
+        openButtonGestures(home_button::SCREEN);
+        return;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+      case SettingAction::ShortcutButton:
+        openButtonGestures(shortcut_button::SCREEN);
+        return;
+#endif
+      case SettingAction::TapZones: {
+        auto activity = makeUniqueNoThrow<TapZonesSettingsActivity>(renderer, mappedInput);
         if (!activity) {
-          LOG_ERR("SET", "OOM: Home button settings");
+          LOG_ERR("SET", "OOM: Tap zones settings");
           return;
         }
         startActivityForResult(std::move(activity), [this](const ActivityResult&) { requestUpdate(); });
         return;
       }
+#endif
       case SettingAction::RemapFrontButtons:
         startActivityForResult(std::make_unique<ButtonRemapActivity>(renderer, mappedInput), resultHandler);
         break;
@@ -509,6 +563,31 @@ void SettingsActivity::toggleSelectedSetting() {
                                  rebuildSettings();
                                });
         break;
+#if CROSSPOINT_DESSEN_APPS
+      case SettingAction::HomeApp: {
+        const std::vector<HomeApp> apps = scanHomeApps();
+        std::vector<std::string> options;
+        options.reserve(apps.size() + 1);
+        options.emplace_back("Default (CrossPoint)");
+        int current = 0;
+        for (size_t i = 0; i < apps.size(); i++) {
+          options.push_back(apps[i].title);
+          if (apps[i].appPath == SETTINGS.customHomeApp) current = static_cast<int>(i) + 1;
+        }
+        optionPopup.show(StrId::STR_HOME_LAUNCHER, options, current, [this, apps](const int idx) {
+          if (idx <= 0 || idx > static_cast<int>(apps.size())) {
+            SETTINGS.customHomeApp[0] = '\0';
+          } else {
+            strncpy(SETTINGS.customHomeApp, apps[idx - 1].appPath.c_str(), sizeof(SETTINGS.customHomeApp) - 1);
+            SETTINGS.customHomeApp[sizeof(SETTINGS.customHomeApp) - 1] = '\0';
+          }
+          SETTINGS.saveToFile();
+          rebuildSettings();
+        });
+        requestUpdate();
+        return;
+      }
+#endif
 #if FREEINK_DEVICE_EEGO_A4
       case SettingAction::CalibrateDisplay: {
         const char* const options[] = {tr(STR_CANCEL), tr(STR_CONFIRM)};
@@ -600,6 +679,31 @@ void SettingsActivity::toggleSelectedSetting() {
           LOG_ERR("SETTINGS", "OOM: KeyboardLayoutsActivity");
         }
         break;
+      case SettingAction::PasscodeLock:
+      case SettingAction::ChangePasscode: {
+        // Turning off or changing asks for the current code first.
+        const auto passcodeMode = setting.action == SettingAction::ChangePasscode ? PasscodeActivity::Mode::Change
+                                  : passcode::enabled()                           ? PasscodeActivity::Mode::TurnOff
+                                                                                  : PasscodeActivity::Mode::TurnOn;
+        auto activity = makeUniqueNoThrow<PasscodeActivity>(renderer, mappedInput, passcodeMode);
+        if (!activity) {
+          LOG_ERR("SETTINGS", "OOM: PasscodeActivity");
+          return;
+        }
+        // The Change Passcode row comes and goes with the lock.
+        startActivityForResult(std::move(activity), [this](const ActivityResult&) {
+          rebuildSettings();
+          nav.selected = std::min(nav.selected.load(), static_cast<int>(settings.size()) - 1);
+        });
+        return;
+      }
+      case SettingAction::ShowSleepHighlight:
+        if (auto activity = makeUniqueNoThrow<HighlightPreviewActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), nullptr);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: HighlightPreviewActivity");
+        }
+        break;
       case SettingAction::About:
         if (auto activity = makeUniqueNoThrow<AboutActivity>(renderer, mappedInput)) {
           startActivityForResult(std::move(activity), nullptr);
@@ -648,6 +752,18 @@ void SettingsActivity::syncQuickResumeTimeoutForSleepScreen(bool sleepScreenChan
   }
 }
 
+#if FREEINK_CAP_TOUCH
+void SettingsActivity::openButtonGestures(const ButtonGestureSettings& gestures) {
+  // Activities must outlive this call and are owned by the activity stack.
+  auto activity = makeUniqueNoThrow<HomeButtonSettingsActivity>(renderer, mappedInput, gestures);
+  if (!activity) {
+    LOG_ERR("SET", "OOM: Button gesture settings");
+    return;
+  }
+  startActivityForResult(std::move(activity), [this](const ActivityResult&) { requestUpdate(); });
+}
+#endif
+
 void SettingsActivity::openSleepTimeoutPicker() {
   startActivityForResult(
       std::make_unique<IntervalSelectionActivity>(
@@ -669,6 +785,16 @@ std::string SettingsActivity::settingValueText(const SettingInfo& setting) {
     return name[0] == '\0' ? tr(STR_DEFAULT_VALUE) : name;
   }
   if (setting.action == SettingAction::Plugins) return SETTINGS.pluginsEnabled ? tr(STR_ENABLED) : tr(STR_DISABLED);
+  if (setting.action == SettingAction::PasscodeLock) return passcode::enabled() ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
+#if CROSSPOINT_DESSEN_APPS
+  if (setting.action == SettingAction::HomeApp) {
+    const std::string p = SETTINGS.customHomeApp;
+    if (p.empty()) return "Default";
+    const size_t slash = p.find_last_of('/');  // ".../plugins/<name>/app.bin" -> <name>
+    const size_t prev = slash == std::string::npos ? std::string::npos : p.find_last_of('/', slash - 1);
+    return (slash != std::string::npos && prev != std::string::npos) ? p.substr(prev + 1, slash - prev - 1) : "Custom";
+  }
+#endif
   if (setting.type == SettingType::ENUM && setting.valuePtr != nullptr) {
     // Guard like the valueGetter branch below: a corrupt/migrated settings
     // byte must not index past the enum table.
@@ -704,11 +830,7 @@ std::string SettingsActivity::settingValueText(const SettingInfo& setting) {
 }
 
 void SettingsActivity::buildScreen(UiScreen& screen) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  // Content below the GUI.drawHeader band, above the button hints.
-  screen.setContentMarginFromScreen(fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
-                                                static_cast<int16_t>(metrics.buttonHintsHeight), 0});
-  screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+  screen.setContentMarginFromScreen(fullWidthContentMargin());
 
   // rowItems_ (label/actionValue) was built by rebuildRowItems(); only the
   // live value text needs refreshing here, by assigning into the existing
@@ -729,12 +851,11 @@ void SettingsActivity::buildScreen(UiScreen& screen) {
     }
   }
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = rowItems_.data();
   props.count = static_cast<uint16_t>(rowItems_.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
-  props.valueInset = 8;               // air between the value and the row edge
+  props.valueInset = 8;  // air between the value and the row edge
   // Touch uses the standard list sizing, as in Bluetooth; buttons keep compact labels.
   // maxLines also marks smallText as explicit so the list does not replace it with bodyText.
   props.labelText = mappedInput.hasTouch() ? screen.theme().bodyText : screen.theme().smallText;

@@ -14,13 +14,16 @@
 
 #include "ClippingStore.h"
 #include "CrossPointSettings.h"
+#include "EpubReaderUtils.h"
 #include "MappedInputManager.h"
+#include "WordPanel.h"
 #include "activities/ActivityResult.h"
 #include "clippings/ClippingText.h"
 #include "clippings/SelectionGeometry.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
 #include "util/DictionaryRegistry.h"
+#include "util/WordLookup.h"
 #include "util/WordSelectionInput.h"
 
 using Input = WordSelectionInput;
@@ -116,7 +119,9 @@ void ClipSelectionActivity::onEnter() {
       cancel();
       return;
     }
-    selected = rangeStart = hit;
+    // A reader long-press opens the word panel once the finger lifts.
+    selected = hit;
+    if (mode != Mode::Clip) rangeStart = hit;
     ignoreInitialTouch = true;
   }
   requestUpdate();
@@ -443,7 +448,71 @@ void ClipSelectionActivity::confirmSelection(const ClippingResult::Action action
   finish();
 }
 
+// loop() runs the lookup next, so the panel is drawn once, with its definition.
+void ClipSelectionActivity::showWordPanel() { wordPanel.open(words[selected].text, lookupAvailable); }
+
+void ClipSelectionActivity::onPanelStatus(void* context, const StrId status) {
+  auto* self = static_cast<ClipSelectionActivity*>(context);
+  {
+    RenderLock lock;
+    self->wordPanel.showStatus(status);
+  }
+  self->requestUpdateAndWait();
+}
+
+void ClipSelectionActivity::runPanelLookup() {
+  VocabularyContext wordContext;
+  if (vocabulary) {
+    wordContext = *vocabulary;
+    wordContext.page = static_cast<uint16_t>(vocabularyFirstPage + words[selected].pageOffset + 1);
+    wordContext.startOffset = words[selected].startOffset;
+  }
+  wordPanel.runLookup(&ClipSelectionActivity::onPanelStatus, this, vocabulary ? &wordContext : nullptr);
+  requestUpdate();
+}
+
+void ClipSelectionActivity::applyPanelAction(const WordPanel::Action action) {
+  switch (action) {
+    case WordPanel::Action::None:
+      return;
+    case WordPanel::Action::Redraw:
+      requestUpdate();
+      return;
+    case WordPanel::Action::Close:
+      // Back to word picking, or to the page after a long-press.
+      wordPanel.close();
+      wordLookup::forget();
+      if (initialX >= 0) {
+        cancel();
+      } else {
+        requestUpdate();
+      }
+      return;
+    case WordPanel::Action::Highlight:
+      wordPanel.close();
+      wordLookup::forget();
+      rangeStart = selected;
+      highlightChosen = true;
+      requestUpdate();
+      return;
+    case WordPanel::Action::Search:
+    case WordPanel::Action::FullDefinition:
+      wordPanel.close();
+      // Only Full Definition reads the panel's hit, as a hint for the same word.
+      if (action == WordPanel::Action::Search) wordLookup::forget();
+      rangeStart = selected;
+      confirmSelection(action == WordPanel::Action::Search ? ClippingResult::Action::Search
+                                                           : ClippingResult::Action::Lookup);
+      return;
+  }
+}
+
+int ClipSelectionActivity::pickedWordTop() const { return words[selected].y + textOffset(); }
+
+int ClipSelectionActivity::pickedWordBottom() const { return pickedWordTop() + words[selected].height; }
+
 void ClipSelectionActivity::cancel() {
+  wordLookup::forget();
   ActivityResult result;
   result.isCancelled = true;
   setResult(std::move(result));
@@ -476,6 +545,10 @@ void ClipSelectionActivity::loopButtons() {
 }
 
 void ClipSelectionActivity::loop() {
+  if (wordPanel.lookupPending()) {
+    runPanelLookup();
+    return;
+  }
   if (wordCount == 0 && !actionPopup.isActive()) {
     cancel();
     return;
@@ -490,9 +563,31 @@ void ClipSelectionActivity::loop() {
 
   int touchX = 0;
   int touchY = 0;
-  if (ignoreInitialTouch) {
-    if (!mappedInput.isScreenTouchHeld(touchX, touchY)) ignoreInitialTouch = false;
+  if (wordPanel.isOpen()) {
+    if (mappedInput.wasScreenTapped(touchX, touchY)) {
+      applyPanelAction(wordPanel.handleTap(renderer, touchX, touchY, pickedWordTop(), pickedWordBottom()));
+    } else {
+      handleButtons(Input::buttonEdges(mappedInput));
+    }
     return;
+  }
+  if (ignoreInitialTouch) {
+    if (mappedInput.isScreenTouchHeld(touchX, touchY)) {
+      if (mode == Mode::Lookup) {
+        touchDragHasMoved = touchDragHasMoved || std::abs(touchX - touchDragStartX) >= TOUCH_DRAG_MOVEMENT_PX ||
+                            std::abs(touchY - touchDragStartY) >= TOUCH_DRAG_MOVEMENT_PX;
+      }
+      return;
+    }
+    ignoreInitialTouch = false;
+    // A swipe that starts on a word turns the page below instead of opening the panel.
+    const bool swiped =
+        mode == Mode::Lookup && (touchDragHasMoved || mappedInput.wasSwipe() != MappedInputManager::SwipeDir::None);
+    touchDragHasMoved = false;
+    if (!swiped) {
+      if (rangeStart < 0) showWordPanel();
+      return;
+    }
   }
   if (!touchDragSelecting && mappedInput.wasScreenTapped(touchX, touchY)) {
     if (rangeStart >= 0) {
@@ -512,6 +607,9 @@ void ClipSelectionActivity::loop() {
       const int hit = wordAt(touchX, touchY);
       if (hit < 0) {
         cancel();
+      } else if (mode == Mode::Lookup) {
+        selected = hit;
+        showWordPanel();
       } else {
         selected = rangeStart = hit;
         requestUpdate();
@@ -580,7 +678,15 @@ void ClipSelectionActivity::loop() {
       return;
     }
     const int hit = wordAt(touchX, touchY);
-    if (hit >= 0) {
+    if (hit >= 0 && mode == Mode::Lookup) {
+      // The word panel opens once the finger lifts, so that release cannot hit the panel.
+      selected = hit;
+      ignoreInitialTouch = true;
+      touchDragHasMoved = false;
+      touchDragStartX = touchX;
+      touchDragStartY = touchY;
+      requestUpdate();
+    } else if (hit >= 0) {
       selected = rangeStart = hit;
       dragOffsetX = 0;
       dragOffsetY = 0;
@@ -618,10 +724,17 @@ bool ClipSelectionActivity::handleButtons(const uint8_t buttons) {
                                 buttons & Input::INPUT_CONFIRM, buttons & Input::INPUT_BACK,
                                 [this] { requestUpdate(); }))
     return true;
+  if (wordPanel.isOpen()) {
+    applyPanelAction(wordPanel.handleButtons(buttons & (Input::INPUT_PREVIOUS | Input::INPUT_LEFT),
+                                             buttons & (Input::INPUT_NEXT | Input::INPUT_RIGHT),
+                                             buttons & Input::INPUT_CONFIRM, buttons & Input::INPUT_BACK));
+    return true;
+  }
 
   if (buttons & Input::INPUT_BACK) {
     if (rangeStart >= 0 && mode != Mode::DefinitionLookup) {
       rangeStart = -1;
+      highlightChosen = false;
       requestUpdate();
     } else {
       cancel();
@@ -630,6 +743,10 @@ bool ClipSelectionActivity::handleButtons(const uint8_t buttons) {
   }
 
   if (buttons & Input::INPUT_CONFIRM) {
+    if (rangeStart < 0 && mode == Mode::Lookup) {
+      showWordPanel();
+      return true;
+    }
     confirmSelection(isLookup() ? ClippingResult::Action::Lookup : ClippingResult::Action::Clip);
     return true;
   }
@@ -741,7 +858,7 @@ void ClipSelectionActivity::ditherGapBetween(const WordBox& a, const WordBox& b,
 }
 
 bool ClipSelectionActivity::renderIncremental() {
-  if (actionPopup.isActive() || mappedInput.hasTouch()) return false;
+  if (actionPopup.isActive() || wordPanel.isOpen() || mappedInput.hasTouch()) return false;
   if (lastRenderedPageOffset < 0 || lastRenderedPageOffset != currentPageOffset) return false;
   const int offset = textOffset();
   const int offsetX = textXOffset();
@@ -796,7 +913,7 @@ bool ClipSelectionActivity::renderIncremental() {
     page.render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
     scope.endScanAndPrewarm();
     renderer.fillRect(left, top, right - left, bottom - top, false);
-    page.render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
+    EpubReaderUtils::renderPage(renderer, page, fontId, marginLeft + offsetX, marginTop + offset);
     drawSelection();
     renderer.setClipRect(clip[0], clip[1], clip[2], clip[3]);
   }
@@ -856,9 +973,10 @@ void ClipSelectionActivity::render(RenderLock&&) {
   auto scope = fcm->createPrewarmScope();
   pageAt(currentPageOffset).render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
   scope.endScanAndPrewarm();
-  pageAt(currentPageOffset).render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
+  EpubReaderUtils::renderPage(renderer, pageAt(currentPageOffset), fontId, marginLeft + offsetX, marginTop + offset);
   if (wordCount != 0) drawSelection();
   renderer.setClipRect(clip[0], clip[1], clip[2], clip[3]);
+  if (wordPanel.isOpen()) wordPanel.render(renderer, pickedWordTop(), pickedWordBottom());
 
   const auto labels = mappedInput.mapLabels(
       tr(STR_BACK), rangeStart < 0 ? tr(STR_SELECT) : (isLookup() ? tr(STR_LOOKUP) : tr(STR_DONE)), tr(STR_DIR_LEFT),
@@ -871,4 +989,6 @@ void ClipSelectionActivity::render(RenderLock&&) {
   lastRenderedTextXOffset = offsetX;
   lastRenderedRangeStart = rangeStart;
   lastRenderedSelected = selected;
+  // The next frame must repaint the area under a closed panel.
+  if (wordPanel.isOpen()) lastRenderedPageOffset = -1;
 }

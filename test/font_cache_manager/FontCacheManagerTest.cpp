@@ -158,6 +158,20 @@ TEST(FontCacheManagerTest, ReleaseCallbackFiresOnReleaseSdFontCaches) {
   EXPECT_EQ(1, callbackCallCount);
 }
 
+TEST(FontCacheManagerTest, ReleaseKeepsAdvanceTablesOnlyWhenAsked) {
+  SdCardFont font;
+  const std::map<int, EpdFontFamily> noBuiltinFonts;
+  const std::map<int, SdCardFont*> sdFonts{{7, &font}};
+  FontCacheManager manager(noBuiltinFonts, sdFonts, kNoTtfFonts);
+
+  manager.releaseSdFontCaches();
+  EXPECT_EQ(1, font.releaseCount);
+  EXPECT_FALSE(font.keptAdvanceTable);
+  manager.releaseSdFontCaches(true);
+  EXPECT_EQ(2, font.releaseCount);
+  EXPECT_TRUE(font.keptAdvanceTable);
+}
+
 TEST(FontCacheManagerTest, IdleLookaheadDefaultsToOneForNonTtfFonts) {
   const std::map<int, EpdFontFamily> noBuiltinFonts;
   const std::map<int, SdCardFont*> noSdFonts;

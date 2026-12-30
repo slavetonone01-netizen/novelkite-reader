@@ -6,6 +6,11 @@
 
 #include "ShapingTokens.h"
 
+// Experiment: -DCHAPTER_BUILD_O2 builds this hot chapter-build code for speed.
+#ifdef CHAPTER_BUILD_O2
+#pragma GCC optimize("O2")
+#endif
+
 void EpdFont::getTextBounds(const char* string, const int startX, const int startY, int* minX, int* minY, int* maxX,
                             int* maxY, const EpdFont* fallback, const bool omitMissing) const {
   *minX = startX;
@@ -244,6 +249,12 @@ const EpdGlyph* EpdFont::getGlyph(const uint32_t cp, EpdGlyph& scratch, uint32_t
 
   if (count > 0) {
     const EpdUnicodeInterval* intervals = data->intervals;
+    // Most text is in the first interval (ASCII), so try it before the binary search.
+    if (cp >= intervals[0].first && cp <= intervals[0].last) {
+      const uint32_t i = intervals[0].offset + (cp - intervals[0].first);
+      if (index) *index = i;
+      return &data->glyphAt(i, scratch);
+    }
     const auto* end = intervals + count;
 
     // upper_bound: range lookup. Finds the first interval with first > cp, so the

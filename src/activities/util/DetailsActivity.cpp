@@ -223,9 +223,28 @@ void DetailsActivity::render(RenderLock&&) {
   if (needsLayout()) return;
 
   if (coverRect.width > 0 && coverRect.height > 0) {
-    if (ImageToFramebufferDecoder* decoder = ImageDecoderFactory::getDecoder(spec.coverPath)) {
+    ImageToFramebufferDecoder* decoder = ImageDecoderFactory::getDecoder(spec.coverPath);
+    ImageDimensions dims;
+    if (decoder && decoder->getDimensions(spec.coverPath, dims) && dims.width > 0 && dims.height > 0) {
+      // The decoder writes panel pixels: decode at the cover box's physical size.
       RenderConfig cfg{coverRect.x, coverRect.y, coverRect.width, coverRect.height};
-      decoder->decodeToFramebuffer(spec.coverPath, renderer, cfg);
+      renderer.physicalRect(cfg.x, cfg.y, cfg.maxWidth, cfg.maxHeight);
+      // Fit (never enlarge) here, so the drawn rectangle is known for Night Mode.
+      const float scale = std::min(
+          {1.0f, static_cast<float>(cfg.maxWidth) / dims.width, static_cast<float>(cfg.maxHeight) / dims.height});
+      cfg.maxWidth = std::max(1, static_cast<int>(dims.width * scale));
+      cfg.maxHeight = std::max(1, static_cast<int>(dims.height * scale));
+      cfg.useExactDimensions = true;
+      [[maybe_unused]] const GfxRenderer::PhysicalScope physical(renderer);
+      // This page has no gray pass: dither the cover so its grays do not print black.
+      struct DitherScope {
+        GfxRenderer& renderer;
+        ~DitherScope() { renderer.setDitherImagesInBw(false); }
+      } ditherScope{renderer};
+      renderer.setDitherImagesInBw(true);
+      if (decoder->decodeToFramebuffer(spec.coverPath, renderer, cfg)) {
+        renderer.preserveImagePolarity(cfg.x, cfg.y, cfg.maxWidth, cfg.maxHeight);
+      }
     }
   }
 

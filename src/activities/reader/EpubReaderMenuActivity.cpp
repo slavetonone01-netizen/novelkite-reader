@@ -6,11 +6,14 @@
 #include <I18n.h>
 
 #include "CrossPointSettings.h"
+#include "CrossPointState.h"
 #include "KOReaderCredentialStore.h"
 #include "MappedInputManager.h"
 #include "ReaderUtils.h"
+#include "SettingLabels.h"
 #include "components/UITheme.h"
 #include "util/PluginEvents.h"
+#include "util/ShelfActions.h"
 #include "util/SlideSwitch.h"
 
 namespace fui = freeink::ui;
@@ -66,6 +69,8 @@ void EpubReaderMenuActivity::buildMenuItems(std::vector<MenuItem>& items, const 
   items.clear();
   items.reserve(MAX_MENU_ITEMS);
   items.push_back({MenuAction::SELECT_CHAPTER, StrId::STR_SELECT_CHAPTER});
+  items.push_back({MenuAction::SEARCH_BOOK, StrId::STR_SEARCH_IN_BOOK});
+  items.push_back({MenuAction::SHELVES, StrId::STR_LIBRARY_TAB_SHELVES});
   if (hasFootnotes) {
     items.push_back({MenuAction::FOOTNOTES, StrId::STR_FOOTNOTES});
   }
@@ -86,9 +91,8 @@ void EpubReaderMenuActivity::buildMenuItems(std::vector<MenuItem>& items, const 
   if (bleturner::status().compiledIn && SETTINGS.ble.peerAddr[0] != '\0') {
     items.push_back({MenuAction::BLUETOOTH, StrId::STR_BT_PAGE_TURNER});
   }
-  if (SETTINGS.dictionaryName[0] != '\0') {
-    items.push_back({MenuAction::DICTIONARY, StrId::STR_LOOKUP});
-  }
+  items.push_back(
+      {MenuAction::DICTIONARY, SETTINGS.dictionaryName[0] != '\0' ? StrId::STR_LOOKUP : StrId::STR_SELECT_WORD});
   items.push_back({MenuAction::ROTATE_SCREEN, StrId::STR_ORIENTATION});
   items.push_back({MenuAction::AUTO_PAGE_TURN, StrId::STR_AUTO_TURN_PAGES_PER_MIN});
   items.push_back({MenuAction::GO_TO_PERCENT, StrId::STR_GO_TO_PERCENT});
@@ -137,7 +141,7 @@ void EpubReaderMenuActivity::activateIndex(const int index) {
 
   const auto selectedAction = menuItems[index].action;
   if (selectedAction == MenuAction::ROTATE_SCREEN) {
-    optionPopup.show(StrId::STR_ORIENTATION, orientationLabels.data(), static_cast<int>(orientationLabels.size()),
+    optionPopup.show(StrId::STR_ORIENTATION, ORIENTATION_IDS, static_cast<int>(std::size(ORIENTATION_IDS)),
                      pendingOrientation, [this](int idx) {
                        pendingOrientation = idx;
                        // Rotate the menu immediately. Only the renderer turns;
@@ -158,6 +162,14 @@ void EpubReaderMenuActivity::activateIndex(const int index) {
                        requestUpdate();
                      });
     requestUpdate();
+    return;
+  }
+
+  if (selectedAction == MenuAction::SHELVES) {
+    if (!APP_STATE.openEpubPath.empty()) {
+      shelf_actions::showPopup(optionPopup, APP_STATE.openEpubPath, title, [this] { requestUpdate(); });
+      requestUpdate();
+    }
     return;
   }
 
@@ -207,12 +219,10 @@ bool EpubReaderMenuActivity::handleButtons() {
 
 void EpubReaderMenuActivity::buildScreen(UiScreen& screen) {
   const auto& metrics = UITheme::getInstance().getMetrics();
-  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
-  // Content: the safe area minus the header band GUI.drawHeader paints.
-  screen.setContentMarginFromScreen(fui::Insets{
-      static_cast<int16_t>(safe.y + metrics.topPadding + metrics.headerHeight),
-      static_cast<int16_t>(renderer.getScreenWidth() - (safe.x + safe.width)),
-      static_cast<int16_t>(renderer.getScreenHeight() - (safe.y + safe.height)), static_cast<int16_t>(safe.x)});
+  // The sub-header band touches the header, so remove the gap below it.
+  auto margin = safeAreaContentMargin(renderer);
+  margin.top = static_cast<int16_t>(margin.top - metrics.verticalSpacing);
+  screen.setContentMarginFromScreen(margin);
 
   // Progress summary where the old sub-header band sat.
   std::string progressLine;
@@ -231,7 +241,7 @@ void EpubReaderMenuActivity::buildScreen(UiScreen& screen) {
   for (size_t i = 0; i < menuItems.size(); i++) {
     const auto action = menuItems[i].action;
     if (action == MenuAction::ROTATE_SCREEN) {
-      menuRowItems[i].value = I18N.get(orientationLabels[pendingOrientation]);
+      menuRowItems[i].value = I18N.get(ORIENTATION_IDS[pendingOrientation]);
     } else if (action == MenuAction::AUTO_PAGE_TURN) {
       menuRowItems[i].value = pageTurnLabels[selectedPageTurnOption];
     } else if (action == MenuAction::NIGHT_MODE) {
@@ -243,12 +253,11 @@ void EpubReaderMenuActivity::buildScreen(UiScreen& screen) {
     }
   }
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = menuRowItems;
   props.count = static_cast<uint16_t>(menuItems.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
-  props.valueInset = 8;               // air between the value and the row edge
+  props.valueInset = 8;  // air between the value and the row edge
   // Label at the value's font size: both sides of the row read as one unit.
   // maxLines=2 also marks the style caller-owned (see textStyleUnset).
   props.labelText = screen.theme().smallText;

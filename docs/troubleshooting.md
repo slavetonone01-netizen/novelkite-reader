@@ -56,6 +56,6 @@ This document shows common issues and possible solutions while using the device 
 
 - When the router refuses the password, the reader says "Couldn't join. The Wi-Fi password may be wrong." Press **Retype**, enter the new password, and choose to save it.
 - For other failures, you'll be prompted to "Forget Network":
-  1. Select **Yes** to remove the saved password
+  1. Select **Forget Network?** to remove the saved password
   2. Reconnect and enter the password again
   3. Choose to save the new password

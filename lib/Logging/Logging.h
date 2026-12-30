@@ -40,6 +40,9 @@ static HardwareSerial& logSerial = Serial;
 #endif
 
 void logPrintf(const char* level, const char* origin, const char* format, ...);
+#ifdef CHAPTER_BUILD_PROFILE
+extern uint32_t logPrintfCount;  // lines formatted so far (chapter build profiling)
+#endif
 
 #ifdef ENABLE_SERIAL_LOG
 #if LOG_LEVEL >= 0

@@ -4,16 +4,25 @@
 #include <ComplexShaper.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <Serialization.h>
 
+#ifdef CHAPTER_BUILD_PROFILE
+#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
+
 #include <algorithm>
 
+#include "BuildProfile.h"
 #include "Epub/css/CssParser.h"
 #include "Page.h"
 #include "hyphenation/Hyphenator.h"
+#include "parsers/AnchorTextOffset.h"
 #include "parsers/ChapterHtmlSlimParser.h"
 
 namespace {
@@ -92,7 +101,12 @@ namespace {
 // v78: text-transform changes the stored text.
 // v79: Keep closing punctuation attached after explicit hyphens and em dashes.
 // v80: Small caps measure with a smaller font size when one exists.
-constexpr uint8_t SECTION_FILE_VERSION = 80;
+// v81: Support final shaping of Arabic ae (U+06D5)
+// v83: Lines store whether they are a heading and, in tables, their cell's right edge, for reading guidelines.
+// v84: Record non-TOC anchors on their exact rendered page (including multi-page paragraphs and carry-over).
+// v85: Images show at twice their pixel size (CSS pixel scale), fitted to the text width and page.
+// v86: More hyphenation languages (built in, and from /hyphenation on the SD card).
+constexpr uint8_t SECTION_FILE_VERSION = 86;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects
@@ -115,6 +129,23 @@ constexpr uint32_t HEADER_SIZE = sizeof(uint8_t) + sizeof(int) + sizeof(float) +
                                  sizeof(uint8_t) + sizeof(bool) + sizeof(uint32_t) + sizeof(uint32_t) +
                                  sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(int8_t) +
                                  sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint8_t);
+// A page is about a thousand small writes. Buffered, each SD write call covers several
+// whole sectors instead of one locked SdFat call per field. With PSRAM, SD fonts also
+// keep their advance tables (held there) across chapter builds instead of re-reading
+// them from the card; the C3 frees them for the build's internal heap.
+#ifdef BOARD_HAS_PSRAM
+constexpr size_t SECTION_WRITE_BUFFER_SIZE = 8192;
+constexpr bool KEEP_ADVANCE_TABLES = true;
+#else
+constexpr size_t SECTION_WRITE_BUFFER_SIZE = 4096;
+constexpr bool KEEP_ADVANCE_TABLES = false;
+#endif
+// Kept free beyond the optional speed-ups so a tight heap still builds, only slower.
+constexpr size_t BUILD_HEAP_HEADROOM = 16 * 1024;
+
+bool heapLeavesRoomFor(const size_t bytes) {
+  return HalMemory::getDefaultHeap().largestBlockBytes >= bytes + BUILD_HEAP_HEADROOM;
+}
 }  // namespace
 
 // Out-of-line so the unique_ptr<ChapterHtmlSlimParser> in BuildContext can be
@@ -130,6 +161,113 @@ Section::Section(const std::shared_ptr<Epub>& epub, const int spineIndex, GfxRen
 // (no-op once a build has completed or never started).
 Section::~Section() { suspendBuild(); }
 
+#ifdef CHAPTER_BUILD_PROFILE
+namespace {
+// Per-page breakdown in microseconds since the previous page; "outside" is the time
+// between build steps (main loop, rendering, yields). "sd" is the part of "ser" spent
+// in buffered SD writes, "cpu" the time this task actually ran (the rest went to other
+// tasks), "logs" the log lines printed. Totals accumulate for the chapter summary.
+struct PageProfile {
+  uint32_t us[buildprofile::COUNT] = {};
+  uint32_t sdUs = 0;
+  uint32_t cpuUs = 0;
+  uint32_t logs = 0;
+};
+PageProfile chapterProfile;
+uint32_t chapterProfilePages = 0;
+uint32_t lastTaskRunTime = 0;
+uint32_t lastLogCount = 0;
+
+void logProfileLine(const char* label, const int page, const PageProfile& p, const uint32_t reads,
+                    const uint32_t readBytes) {
+  uint32_t total = 0;
+  for (int i = 0; i < buildprofile::COUNT; ++i) total += p.us[i];
+  const auto u = [](const uint32_t v) { return static_cast<unsigned long>(v); };
+  // Per page, the task run time is lumpy (FreeRTOS updates it only when the task is switched
+  // out), so cpu is printed only in the summaries, where it averages out.
+  LOG_INF("PROF",
+          "%s %d: total=%lu cpu=%lu outside=%lu step=%lu read=%lu parse=%lu css=%lu words=%lu layout=%lu "
+          "measure=%lu breaks=%lu hyph=%lu addline=%lu ser=%lu (sd=%lu) log=%lu logs=%lu reads=%lu bytes=%lu",
+          label, page, u(total), u(p.cpuUs), u(p.us[buildprofile::Outside]), u(p.us[buildprofile::Step]),
+          u(p.us[buildprofile::Read]), u(p.us[buildprofile::Parse]), u(p.us[buildprofile::Css]),
+          u(p.us[buildprofile::Words]), u(p.us[buildprofile::Layout]), u(p.us[buildprofile::Measure]),
+          u(p.us[buildprofile::Breaks]), u(p.us[buildprofile::Hyphenate]), u(p.us[buildprofile::AddLine]),
+          u(p.us[buildprofile::Serialize]), u(p.sdUs), u(p.us[buildprofile::Log]), u(p.logs), u(reads), u(readBytes));
+}
+
+// Run time of every task since the previous call: shows who else used the CPU.
+void logTaskRunTimes() {
+  constexpr UBaseType_t MAX_TASKS = 32;
+  struct Entry {
+    TaskHandle_t handle;
+    uint32_t runTime;
+  };
+  static Entry previous[MAX_TASKS] = {};
+  static UBaseType_t previousCount = 0;
+  static TaskStatus_t status[MAX_TASKS];
+  const UBaseType_t count = uxTaskGetSystemState(status, MAX_TASKS, nullptr);
+  for (UBaseType_t i = 0; i < count; ++i) {
+    uint32_t before = 0;
+    for (UBaseType_t j = 0; j < previousCount; ++j) {
+      if (previous[j].handle == status[i].xHandle) before = previous[j].runTime;
+    }
+    const uint32_t delta = static_cast<uint32_t>(status[i].ulRunTimeCounter) - before;
+    if (delta >= 1000) {
+      LOG_INF("PROF", "  task %-16s prio=%u core=%d ran=%lu us", status[i].pcTaskName,
+              static_cast<unsigned>(status[i].uxCurrentPriority), static_cast<int>(status[i].xCoreID),
+              static_cast<unsigned long>(delta));
+    }
+  }
+  for (UBaseType_t i = 0; i < count; ++i) {
+    previous[i] = {status[i].xHandle, static_cast<uint32_t>(status[i].ulRunTimeCounter)};
+  }
+  previousCount = count;
+}
+}  // namespace
+
+void Section::logBuildProfileSummary() {
+  if (chapterProfilePages == 0) return;
+  logProfileLine("sum-pages", static_cast<int>(chapterProfilePages), chapterProfile, 0, 0);
+  LOG_INF("PROF", "  heap internal free=%u largest=%u, psram free=%u",
+          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+          static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+  logTaskRunTimes();
+}
+
+void Section::logBuildProfile(const int page) {
+  using namespace buildprofile;
+  const Scope logScope(Log);  // settles the running bucket; this line's cost lands on the next page
+  PageProfile p;
+  for (int i = 0; i < COUNT; ++i) p.us[i] = state.us[i];
+  p.sdUs = halBufferedWriteUs;
+  halBufferedWriteUs = 0;
+  TaskStatus_t self;
+  vTaskGetInfo(nullptr, &self, pdFALSE, eRunning);
+  const uint32_t runTime = static_cast<uint32_t>(self.ulRunTimeCounter);
+  if (page == 0) {
+    chapterProfile = {};
+    chapterProfilePages = 0;
+    lastTaskRunTime = runTime;
+    logTaskRunTimes();  // baseline
+  }
+  p.logs = logPrintfCount - lastLogCount;
+  logProfileLine("page", page, p, state.reads, state.readBytes);
+  for (int i = 0; i < COUNT; ++i) {
+    chapterProfile.us[i] += p.us[i];
+    state.us[i] = 0;
+  }
+  chapterProfile.sdUs += p.sdUs;
+  chapterProfile.cpuUs = runTime - lastTaskRunTime;  // since page 0
+  chapterProfile.logs += p.logs;
+  ++chapterProfilePages;
+  if (chapterProfilePages % 10 == 0) logBuildProfileSummary();
+  state.reads = 0;
+  state.readBytes = 0;
+  lastLogCount = logPrintfCount;  // excludes the lines printed here
+}
+#endif
+
 uint32_t Section::onPageComplete(std::unique_ptr<Page> page) {
   if (!file) {
     LOG_ERR("SCT", "File not open for writing page %d", builtPageCount_);
@@ -137,11 +275,18 @@ uint32_t Section::onPageComplete(std::unique_ptr<Page> page) {
   }
 
   const uint32_t position = file.position();
-  if (!page->serialize(file)) {
-    LOG_ERR("SCT", "Failed to serialize page %d", builtPageCount_);
-    return 0;
+  {
+    BUILD_PROFILE_SCOPE(Serialize);
+    if (!page->serialize(file)) {
+      LOG_ERR("SCT", "Failed to serialize page %d", builtPageCount_);
+      return 0;
+    }
   }
+#ifdef CHAPTER_BUILD_PROFILE
+  logBuildProfile(builtPageCount_);
+#else
   LOG_DBG("SCT", "Page %d processed", builtPageCount_);
+#endif
 
   builtPageCount_++;
   // pageCount is the pages available to read: a rebuild over a partial only raises it
@@ -325,7 +470,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   }
   // Reclaim rebuildable font caches before CSS and layout allocations.
   if (auto* fontCache = renderer.getFontCacheManager()) {
-    fontCache->releaseSdFontCaches();
+    fontCache->releaseSdFontCaches(KEEP_ADVANCE_TABLES);
   }
   buildComplete_ = false;
   builtPageCount_ = 0;
@@ -503,6 +648,15 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   ctx->parser->setPublisherFonts(spec.publisherFonts);
   Hyphenator::setPreferredLanguage(epub->getLanguage());
   ComplexShaper::setDocumentLanguage(epub->getLanguage().c_str());
+  // The write buffer and word-width cache only speed the build up, so they come after the
+  // CSS rules and parser (the build's largest blocks) and only while the heap keeps headroom
+  // for the build itself. Half the buffer on a tighter heap; unbuffered if neither fits.
+  if (heapLeavesRoomFor(SECTION_WRITE_BUFFER_SIZE)) {
+    if (!file.bufferWrites(SECTION_WRITE_BUFFER_SIZE)) file.bufferWrites(SECTION_WRITE_BUFFER_SIZE / 2);
+  } else if (heapLeavesRoomFor(SECTION_WRITE_BUFFER_SIZE / 2)) {
+    file.bufferWrites(SECTION_WRITE_BUFFER_SIZE / 2);
+  }
+  if (heapLeavesRoomFor(WORD_WIDTH_CACHE_BYTES)) ctx->wordWidths = installWordWidthCache();
   build_ = std::move(ctx);
 
   if (!build_->parser->beginParse()) {
@@ -523,6 +677,7 @@ bool Section::buildSomeMore(const int maxPages, bool (*yieldNow)()) {
   // pageCount stays pinned at the partial's watermark until the build passes it, which
   // would otherwise turn one "small" chunk into a blocking rebuild of the whole watermark.
   const int startCount = builtPageCount_;
+  BUILD_PROFILE_SCOPE(Step);
   for (;;) {
     const auto status = build_->parser->parseStep();
     if (status == ChapterHtmlSlimParser::ParseStatus::Error) {
@@ -542,15 +697,24 @@ bool Section::buildSomeMore(const int maxPages, bool (*yieldNow)()) {
   }
 }
 
-bool Section::hasHtmlCache() const {
-  const std::string htmlPath = epub->getCachePath() + "/html/" + std::to_string(spineIndex) + ".html";
-  return Storage.exists(htmlPath.c_str());
+std::string Section::htmlCachePathFor(const Epub& epub, const int spineIndex) {
+  return epub.getCachePath() + "/html/" + std::to_string(spineIndex) + ".html";
+}
+
+std::string Section::htmlCachePath() const { return htmlCachePathFor(*epub, spineIndex); }
+
+bool Section::hasHtmlCache() const { return Storage.exists(htmlCachePath().c_str()); }
+
+std::optional<uint16_t> Section::findUnindexedAnchor(const std::string& anchor) const {
+  const auto offset = findAnchorTextOffset(htmlCachePath(), anchor);
+  return offset ? getPageForVisibleTextOffset(*offset) : std::nullopt;
 }
 
 std::optional<uint16_t> Section::findAnchorDuringBuild(const std::string& anchor) const {
   if (!build_ || !build_->parser) return std::nullopt;
   for (const auto& [key, page] : build_->parser->getAnchors()) {
-    if (key == anchor) return page;
+    // Wait until the anchor's page is emitted so page-break carry-over has finalized its index.
+    if (key == anchor && page < builtPageCount_) return page;
   }
   return std::nullopt;
 }
@@ -751,8 +915,13 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
   // version last makes it the commit point: a crash before here leaves version 0.
   file.seek(0);
   serialization::writePod(file, version);
-  // Explicit close() required: member variable persists beyond function scope
-  file.close();
+  // Explicit close() required: member variable persists beyond function scope.
+  // close() also reports a failed buffered write.
+  if (!file.close()) {
+    LOG_ERR("SCT", "Failed to write section file");
+    Storage.remove(binTmpPath().c_str());
+    return false;
+  }
 
   // Swap into place. A crash between remove and rename loses the old file but keeps a
   // fully-committed tmp; the next build just removes it and rebuilds.
@@ -801,9 +970,12 @@ bool Section::finalizeBuild() {
   partial_ = false;
   partialPageCount_ = 0;
   pageCount = builtPageCount_;
+#ifdef CHAPTER_BUILD_PROFILE
+  logBuildProfileSummary();
+#endif
   // Drop caches grown beside parser allocations so prewarming can reuse the freed space.
   if (auto* fontCache = renderer.getFontCacheManager()) {
-    fontCache->releaseSdFontCaches();
+    fontCache->releaseSdFontCaches(KEEP_ADVANCE_TABLES);
   }
   return true;
 }

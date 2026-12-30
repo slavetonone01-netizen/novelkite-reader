@@ -7,13 +7,17 @@ If CrossPoint enables external RAM on your device, you can load `.ttf`, `.otf`,
 and `.ttc` files directly. Otherwise, convert them to `.cpfont` files first.
 All devices can use `.cpfont` files.
 
+In the reader’s Text panel, the font-size popup shows as many sizes as fit on screen.
+Swipe up or down to scroll, then tap a size. Navigation buttons move the selection
+and scroll it into view; Select applies it.
+
 The font releases include a `LICENSE` file with the original font notices.
 If you distribute font copies, keep the applicable notices with those copies.
 The source notices are in [licenses/fonts.txt](../licenses/fonts.txt).
 
 ## Installing Fonts
 
-There are three ways to install `.cpfont` fonts. On devices with external RAM,
+There are four ways to install `.cpfont` fonts. On devices with external RAM,
 you can copy TTF, OTF, and TTC files to the SD card. You can also upload TTF and
 OTF files through Send Files over Wi-Fi.
 
@@ -62,6 +66,16 @@ OTF files through Send Files over Wi-Fi.
 
 3. Insert the SD card and power on your CrossPoint reader
 
+### Option 4: NovelKite account
+
+A reader with a NovelKite account also downloads the fonts ticked under
+**Fonts** on the account page at app.novelkite.com (about 30 Google Fonts,
+converted to `.cpfont`), on the way into sleep. Each family is downloaded into
+a hidden `.nk-<Family>` folder and renamed to `<Family>` once every file has
+matched its SHA-256, so it never shows half-done. Folders it made hold a
+`.novelkite` file; only those are removed when a font is unticked, and not
+while it is the reader or UI font. See `src/util/FontSync.cpp`.
+
 ### Direct TTF/OTF/TTC fonts
 
 If CrossPoint enables external RAM on your device, copy a `.ttf`, `.otf`, or
@@ -83,10 +97,17 @@ file in the same family folder takes priority over TTF/OTF/TTC files, so keep
 the two formats in separate folders. If both font roots contain the same family
 name, the copy in `/.fonts/` takes priority.
 
-Direct fonts use the standard reader sizes: 12, 14, 16, and 18 pt. On devices
-with external RAM, the **Fonts** tab in Send Files over Wi-Fi accepts `.ttf` and `.otf`
-uploads as well as `.cpfont` files. To remove a loose font file, delete that
-file from the SD card. The Fonts page can delete families stored in subfolders.
+**Manage Fonts** shows a direct font family as installed when its name matches a
+downloadable family. It does not offer to update it with `.cpfont` files, or to
+delete a loose font file.
+
+Direct fonts offer every whole point size from 8 pt up to a device-dependent
+maximum. The maximum is 22 pt at the standard UI scale and increases on boards
+with a larger UI scale.
+
+On devices with external RAM, the **Fonts** tab in Send Files over Wi-Fi accepts `.ttf`
+and `.otf` uploads as well as `.cpfont` files. To remove a loose font file, delete
+that file from the SD card. The Fonts page can delete families stored in subfolders.
 
 ## Menu Fonts
 
@@ -291,7 +312,7 @@ To make `.cpfont` files for any device, convert your TrueType/OpenType fonts:
 | `vietnamese` | Vietnamese subset (ơ/ư and combining marks) |
 | `ipa-chars` | IPA Extensions + Spacing Modifier Letters (phonetic transcription) |
 | `punctuation` | General punctuation (U+2000–U+206F) |
-| `cjk` | CJK Unified Ideographs + Hiragana + Katakana + Fullwidth, plus kanbun marks ㆑, small katakana ㇰ, ㍉ ㎡, sesame dots ﹅﹆ and 𠮟 |
+| `cjk` | CJK Unified Ideographs + Hiragana + Katakana + Fullwidth, plus kanbun marks ㆑, small katakana ㇰ, enclosed ㈱ ㉑ ㋐, ㍉ ㎡, sesame dots ﹅﹆ and 𠮟 |
 | `hangul` | Korean Hangul syllables + Jamo + Compatibility Jamo |
 | `cherokee` | Cherokee (historic + supplement block) |
 | `tifinagh` | Tifinagh |

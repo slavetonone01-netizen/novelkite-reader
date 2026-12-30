@@ -16,6 +16,21 @@ constexpr int TILE_BORDER = 2;
 constexpr int TILE_TEXT_PADDING = 6;
 constexpr int ICON_SIZE = 32;  // the menu icon bitmaps
 constexpr int ICON_SCALE = 2;
+
+// Draws a size x size 1-bit icon (MSB first, 0 = ink) with each pixel as a crisp
+// scale x scale block, in the same rotated mapping as GfxRenderer::drawIcon; the
+// renderer's own smooth scaling exists only on UI-scale boards.
+void drawIconBlocks(const GfxRenderer& renderer, const uint8_t* bitmap, const int x, const int y, const int size,
+                    const int scale) {
+  const int rowBytes = (size + 7) / 8;
+  for (int row = 0; row < size; row++) {
+    for (int col = 0; col < size; col++) {
+      if (((bitmap[row * rowBytes + (col >> 3)] >> (7 - (col & 7))) & 1) == 0) {
+        renderer.fillRect(x + (size - 1 - row) * scale, y + col * scale, scale, scale);
+      }
+    }
+  }
+}
 constexpr int ICON_GAP = 8;
 }  // namespace
 
@@ -56,7 +71,7 @@ void LyraTilesTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int button
     const int blockHeight = (showIcon ? iconSize + ICON_GAP : 0) + lineHeight * static_cast<int>(lines.size());
     int top = y + (h - blockHeight) / 2;
     if (showIcon) {
-      renderer.drawIcon(icon, x + (w - iconSize) / 2, top, ICON_SIZE, ICON_SCALE);
+      drawIconBlocks(renderer, icon, x + (w - iconSize) / 2, top, ICON_SIZE, ICON_SCALE);
       top += iconSize + ICON_GAP;
     }
     for (const auto& line : lines) {

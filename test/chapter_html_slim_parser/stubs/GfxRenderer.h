@@ -19,6 +19,8 @@ enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
 
 enum Color : uint8_t { Clear = 0x00, White = 0x01, LightGray = 0x05, DarkGray = 0x0A, Black = 0x10 };
 
+class TtfEpdFont;
+
 class GfxRenderer {
  public:
   int boldGlyphAdvance = 8;
@@ -52,12 +54,22 @@ class GfxRenderer {
   }
   mutable int lastLineY = -1;
   mutable int drawnLineCount = 0;
-  void drawLine(int, int y, int, int, int, bool) const {
+  struct RectFill {
+    int x, y, width, height;
+    bool operator==(const RectFill&) const = default;
+  };
+  mutable std::vector<RectFill> lines;
+  void drawLine(int x1, int y, int x2, int, int lineWidth, bool) const {
     lastLineY = y;
     ++drawnLineCount;
+    lines.push_back({x1, y, x2 - x1 + 1, lineWidth});
   }
   mutable std::string boxPaints;
-  void fillRect(int, int, int, int, bool = true) const { boxPaints += 'b'; }
+  mutable std::vector<RectFill> rectFills;
+  void fillRect(int x, int y, int width, int height, bool = true) const {
+    boxPaints += 'b';
+    rectFills.push_back({x, y, width, height});
+  }
   void fillRectDither(int, int, int, int, Color) const { boxPaints += 's'; }
   // Fixture glyphs: 8 px advance, capitals 10 px tall.
   int drawScaledCodepoint(int, uint32_t, EpdFontFamily::Style, int, int, int scale256) const {
@@ -136,10 +148,12 @@ class GfxRenderer {
   int getSpaceWidth(int, EpdFontFamily::Style) const { return 4; }
   bool sdFont = false;
   mutable size_t coldMeasurements = 0;
+  mutable size_t advanceCalls = 0;  // getTextAdvanceX calls (benchmark counter)
   mutable std::set<std::tuple<int, uint8_t, uint32_t>> preparedAdvances;
   int getTextAdvanceX(int fontId, const char* text, EpdFontFamily::Style style, int8_t tracking = 0,
                       BidiUtils::BidiBaseDir = BidiUtils::BidiBaseDir::AUTO,
                       TextMeasureMode = TextMeasureMode::Layout) const {
+    ++advanceCalls;
     int width = 0;
     uint32_t previous = 0;
     while (const uint32_t cp = utf8NextCodepoint(reinterpret_cast<const uint8_t**>(&text))) {
@@ -161,11 +175,18 @@ class GfxRenderer {
                       TextMeasureMode mode = TextMeasureMode::Layout) const {
     return getTextAdvanceX(font, text.display ? text.display : text.text, style, tracking, baseDir, mode);
   }
+  mutable size_t gapCalls = 0;  // getKerning + getSpaceAdvance calls (benchmark counter)
   int getKerning(int, uint32_t left, uint32_t right, EpdFontFamily::Style, int8_t tracking = 0) const {
+    ++gapCalls;
     return trackingBetween(left, right, tracking);
   }
-  int getSpaceAdvance(int, uint32_t, uint32_t, EpdFontFamily::Style) const { return 4; }
+  int getSpaceAdvance(int, uint32_t, uint32_t, EpdFontFamily::Style) const {
+    ++gapCalls;
+    return 4;
+  }
   bool isSdCardFont(int) const { return sdFont; }
+  std::map<int, TtfEpdFont*> ttfFonts;
+  const std::map<int, TtfEpdFont*>& getTtfFonts() const { return ttfFonts; }
   void ensureSdCardFontReady(int fontId, const char* text, uint8_t mask, bool includeSmallCaps = false) const {
     const auto* cursor = reinterpret_cast<const uint8_t*>(text);
     while (const uint32_t cp = utf8NextCodepoint(&cursor)) {
