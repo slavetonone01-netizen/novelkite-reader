@@ -65,6 +65,10 @@ class HalStorage {
 
   bool openFileForRead(const char* moduleName, const char* path, HalFile& file);
   bool openFileForRead(const char* moduleName, const std::string& path, HalFile& file);
+  // Restarts an SPI-mode card (CMD0 and remount) after it rejected a write, so later file
+  // operations work without a reboot. Close every open file first. Returns false where there is
+  // nothing to restart (SDMMC boards) or the restart failed.
+  bool recoverCard();
   bool openFileForWrite(const char* moduleName, const char* path, HalFile& file);
   bool openFileForWrite(const char* moduleName, const std::string& path, HalFile& file);
   bool openFileForWrite(const char* moduleName, const String& path, HalFile& file);

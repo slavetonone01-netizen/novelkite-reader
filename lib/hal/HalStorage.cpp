@@ -38,8 +38,13 @@ HalStorage::HalStorage() {
   assert(storageMutex != nullptr);
 }
 
+namespace {
+// One mount path for startup, card recovery and the USB-MSC remount.
+bool mountCard() { return SDCard.begin(); }
+}  // namespace
+
 // Setup calls begin() before any storage users start.
-bool HalStorage::begin() { return SDCard.begin(); }
+bool HalStorage::begin() { return mountCard(); }
 
 // For the rest of the methods, we acquire the mutex to ensure thread safety
 
@@ -48,6 +53,20 @@ class HalStorage::StorageLock {
   StorageLock() { xSemaphoreTakeRecursive(HalStorage::getInstance().storageMutex, portMAX_DELAY); }
   ~StorageLock() { xSemaphoreGiveRecursive(HalStorage::getInstance().storageMutex); }
 };
+
+// A card that rejects a write is left mid-transfer and ignores later commands, so every open
+// fails until it is restarted. Remounting sends CMD0 first. The SDMMC driver (X4 Pro, X4 Classic)
+// handles busy cards itself and its begin() returns at once while mounted, so there is nothing to
+// restart there. Callers must keep the display off the shared SPI bus meanwhile: begin() drives
+// the panel's chip select high.
+bool HalStorage::recoverCard() {
+#if FREEINK_SD_SDMMC
+  return false;
+#else
+  StorageLock lock;
+  return mountCard();
+#endif
+}
 
 void HalStorage::prepareForDeepSleep() {
   StorageLock lock;
@@ -65,7 +84,7 @@ bool HalStorage::beginUsbDrive() {
 
   if (!usbMassStorage.begin(blockDevice)) {
     LOG_ERR("USB", "USB Drive MSC initialization failed");
-    if (!SDCard.begin()) {
+    if (!mountCard()) {
       LOG_ERR("USB", "Unable to remount SD card after USB Drive startup failure");
     }
     return false;

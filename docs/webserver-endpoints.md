@@ -153,6 +153,11 @@ Notes:
   The card needs free space for both copies while the upload runs. A file
   already named `<name>.part` is replaced. If a folder has the name, the
   request fails with `400` "A folder with this name already exists: <name>".
+- If the SD card rejects a write, the reader retries it on its own first: on the
+  X3/X4 it restarts the card and writes the chunk again. Only when that fails
+  does the request fail with `400` "Failed to write to the SD card. Check it has
+  free space and try again." The partial file is deleted, and the next upload
+  works without a reboot.
 - EPUB cache data for the uploaded path is cleared after a successful upload.
 - Uploading a book file (`.epub`, `.txt`, `.md`, `.xtc`), here or through the
   WebSocket upload, marks the Library index stale, so the book appears the next
@@ -511,7 +516,7 @@ Error messages include:
 | `ERROR:Failed to create file` | Destination file could not be opened |
 | `ERROR:No upload in progress` | Binary data arrived without a matching START |
 | `ERROR:Upload overflow` | Client sent more bytes than declared |
-| `ERROR:Write failed - disk full?` | SD write failed |
+| `ERROR:Failed to write to the SD card. Check it has free space and try again.` | SD write failed after the reader's own retry (a card restart on the X3/X4); the partial file is deleted |
 | `ERROR:File already exists: <name>` | A file with that name exists; WebSocket uploads never replace files |
 
 Incomplete WebSocket uploads are deleted on disconnect or error.

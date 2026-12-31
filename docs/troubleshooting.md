@@ -40,6 +40,10 @@ This document shows common issues and possible solutions while using the device 
 
 **Problem:** File upload doesn't complete or shows an error
 
+If the upload stops with "Failed to write to the SD card. Check it has free space and try again.",
+the reader already retried the write on its own. Try the upload again; you don't need to restart
+the reader.
+
 **Solutions:**
 
 1. Check that the SD card has enough free space

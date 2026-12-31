@@ -901,25 +901,6 @@ static unsigned long uploadStartTime = 0;
 static unsigned long totalWriteTime = 0;
 static size_t writeCount = 0;
 
-static bool flushUploadBuffer(CrossPointWebServer::UploadState& state) {
-  if (state.bufferPos > 0 && state.file) {
-    resetTaskWatchdogIfSubscribed();  // Reset watchdog before potentially slow SD write
-    const unsigned long writeStart = millis();
-    const size_t written = state.file.write(state.buffer.get(), state.bufferPos);
-    totalWriteTime += millis() - writeStart;
-    writeCount++;
-    resetTaskWatchdogIfSubscribed();  // Reset watchdog after SD write
-
-    if (written != state.bufferPos) {
-      LOG_DBG("WEB", "[UPLOAD] Buffer flush failed: expected %d, wrote %d", state.bufferPos, written);
-      state.bufferPos = 0;
-      return false;
-    }
-    state.bufferPos = 0;
-  }
-  return true;
-}
-
 static String uploadDestPath(const CrossPointWebServer::UploadState& state) {
   String filePath = state.path;
   if (!filePath.endsWith("/")) filePath += "/";
@@ -930,6 +911,93 @@ static String uploadDestPath(const CrossPointWebServer::UploadState& state) {
 // The path being written: the destination itself, or "<dest>.part" while overwriting.
 static String uploadWritePath(const CrossPointWebServer::UploadState& state) {
   return state.staged ? uploadDestPath(state) + ".part" : uploadDestPath(state);
+}
+
+static constexpr const char* WRITE_FAILED_MESSAGE =
+    "Failed to write to the SD card. Check it has free space and try again.";
+
+// Builds an upload's path on the failure branch only; null means the upload can't be resumed.
+using UploadPathFn = String (*)(const void* context);
+
+// A write the card rejects (SdFat returns 0) leaves an SPI-mode card stuck mid-transfer: it ignores
+// later commands, so every following open fails until a reboot. After a failed write the file is
+// closed and the card restarted once. If the close succeeded, the file's recorded size is exactly
+// what was written before this chunk, so the file is reopened, its size checked against that
+// offset and the chunk written again. A second failure at the same offset (a full card) fails
+// without another restart, and so does a failed close; the caller then deletes the partial file.
+// The restart is skipped while another upload has a file open (remounting drops the shared FAT
+// cache under it), and the render task is held off the shared SPI bus meanwhile. SDMMC boards
+// (X4 Pro, X4 Classic) have no stuck state to clear, so they just fail.
+static __attribute__((noinline)) bool writeOrResume(HalFile& file, const uint8_t* data, const size_t len,
+                                                    const bool otherUploadOpen, const char* tag,
+                                                    const UploadPathFn pathOf, const void* context) {
+  const uint64_t offset = file.position();  // where this chunk starts; every upload appends
+  resetTaskWatchdogIfSubscribed();
+  if (file.write(data, len) == len) return true;
+  LOG_ERR(tag, "[UPLOAD] Write of %u bytes at %llu failed", static_cast<unsigned>(len), offset);
+  const bool closed = file.close();
+  if (!closed) LOG_ERR(tag, "[UPLOAD] Close after failed write failed");
+#if FREEINK_SD_SDMMC
+  (void)otherUploadOpen;
+  (void)pathOf;
+  (void)context;
+  return false;
+#else
+  if (otherUploadOpen) {
+    LOG_ERR(tag, "[UPLOAD] Card not restarted: another upload is open");
+    return false;
+  }
+  bool restarted;
+  {
+    RenderLock render;
+    resetTaskWatchdogIfSubscribed();
+    restarted = Storage.recoverCard();
+    resetTaskWatchdogIfSubscribed();
+  }
+  LOG_ERR(tag, "[UPLOAD] Card restart %s", restarted ? "ok" : "failed");
+  if (!closed || !restarted || !pathOf) return false;
+  const String path = pathOf(context);
+  HalFile reopened = Storage.open(path.c_str(), O_RDWR);
+  const uint64_t size = reopened ? reopened.fileSize64() : 0;
+  if (!reopened || size != offset || !reopened.seek64(offset)) {
+    LOG_ERR(tag, "[UPLOAD] Resume refused: size %llu, expected %llu", size, offset);
+    if (reopened) reopened.close();
+    return false;
+  }
+  file = std::move(reopened);
+  resetTaskWatchdogIfSubscribed();
+  if (file.write(data, len) == len) {
+    LOG_INF(tag, "[UPLOAD] Write at %llu succeeded after card restart", offset);
+    return true;
+  }
+  LOG_ERR(tag, "[UPLOAD] Write at %llu failed again after card restart", offset);
+  file.close();
+  return false;
+#endif
+}
+
+static String httpUploadPath(const void* state) {
+  return uploadWritePath(*static_cast<const CrossPointWebServer::UploadState*>(state));
+}
+
+static String wsUploadFilePath(const void*) {
+  String path = wsUploadPath;
+  if (!path.endsWith("/")) path += "/";
+  return path + wsUploadFileName;
+}
+
+static bool flushUploadBuffer(CrossPointWebServer::UploadState& state) {
+  if (state.bufferPos > 0 && state.file) {
+    const unsigned long writeStart = millis();
+    const bool ok = writeOrResume(state.file, state.buffer.get(), state.bufferPos, wsUploadInProgress, "WEB",
+                                  httpUploadPath, &state);
+    totalWriteTime += millis() - writeStart;
+    writeCount++;
+    resetTaskWatchdogIfSubscribed();  // Reset watchdog after SD write
+    state.bufferPos = 0;
+    return ok;
+  }
+  return true;
 }
 
 // Drop a partially written upload so a truncated book never lands in the library.
@@ -1052,7 +1120,7 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
         // Flush buffer when full
         if (state.bufferPos >= UploadState::UPLOAD_BUFFER_SIZE) {
           if (!flushUploadBuffer(state)) {
-            state.error = "Failed to write to SD card - disk may be full";
+            state.error = WRITE_FAILED_MESSAGE;
             state.file.close();
             state.buffer.reset();
             removeUploadedFile(state);
@@ -1073,14 +1141,24 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
       }
     }
   } else if (upload.status == UPLOAD_FILE_END) {
-    if (!server->client().connected()) return;
+    if (!server->client().connected()) {
+      // Nobody is waiting for the result: drop the partial file and free the handle, which would
+      // otherwise keep later uploads from restarting the card.
+      state.bufferPos = 0;
+      state.buffer.reset();
+      if (state.file) {
+        state.file.close();
+        removeUploadedFile(state);
+      }
+      return;
+    }
     if (state.file) {
       // Flush any remaining buffered data
       if (!flushUploadBuffer(state)) {
-        state.error = "Failed to write final data to SD card";
+        state.error = WRITE_FAILED_MESSAGE;
       }
       // close() writes the final size: a failed close must not replace the original.
-      if (!state.file.close() && state.error.isEmpty()) state.error = "Failed to write final data to SD card";
+      if (!state.file.close() && state.error.isEmpty()) state.error = WRITE_FAILED_MESSAGE;
       bool keepStaged = false;
       if (state.error.isEmpty() && state.staged) {
         resetTaskWatchdogIfSubscribed();  // removing a large original walks its cluster chain
@@ -3071,17 +3149,17 @@ void CrossPointWebServer::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* 
         wsServer->sendTXT(num, "ERROR:Upload overflow");
         return;
       }
-      resetTaskWatchdogIfSubscribed();
-      size_t written = wsUploadFile.write(payload, length);
+      const bool written =
+          writeOrResume(wsUploadFile, payload, length, upload.file.isOpen(), "WS", wsUploadFilePath, nullptr);
       resetTaskWatchdogIfSubscribed();
 
-      if (written != length) {
+      if (!written) {
         abortWsUpload("WS");
-        wsServer->sendTXT(num, "ERROR:Write failed - disk full?");
+        wsServer->sendTXT(num, String("ERROR:") + WRITE_FAILED_MESSAGE);
         return;
       }
 
-      wsUploadReceived += written;
+      wsUploadReceived += length;
 
       // Send progress update (every 64KB or at end)
       if (wsUploadReceived - wsLastProgressSent >= 65536 || wsUploadReceived >= wsUploadSize) {
@@ -3092,8 +3170,14 @@ void CrossPointWebServer::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* 
 
       // Check if upload complete
       if (wsUploadReceived >= wsUploadSize) {
-        // Explicit close() required: file-scope global persists beyond function scope
-        wsUploadFile.close();
+        // Explicit close() required: file-scope global persists beyond function scope. close()
+        // writes the final size, so a failed close means the file is incomplete.
+        if (!wsUploadFile.close()) {
+          LOG_ERR("WS", "Close failed: %s", wsUploadFileName.c_str());
+          abortWsUpload("WS");
+          wsServer->sendTXT(num, String("ERROR:") + WRITE_FAILED_MESSAGE);
+          return;
+        }
         wsUploadInProgress = false;
         wsUploadClientNum = 255;
 
@@ -3317,7 +3401,8 @@ void CrossPointWebServer::handleFontUploadData() {
         remaining -= chunk;
 
         if (fontUpload.bufferPos >= FontUploadState::BUFFER_SIZE) {
-          if (fontUpload.file.write(fontUpload.buffer.get(), fontUpload.bufferPos) != fontUpload.bufferPos) {
+          if (!writeOrResume(fontUpload.file, fontUpload.buffer.get(), fontUpload.bufferPos,
+                             wsUploadInProgress || this->upload.file.isOpen(), "FONT", nullptr, nullptr)) {
             LOG_ERR("WEB", "Font upload write failed: %s", fontUpload.filePath.c_str());
             fontUpload.valid = false;
             break;
@@ -3333,15 +3418,17 @@ void CrossPointWebServer::handleFontUploadData() {
     case UPLOAD_FILE_END: {
       // Flush remaining buffer
       if (fontUpload.valid && fontUpload.bufferPos > 0) {
-        if (fontUpload.file.write(fontUpload.buffer.get(), fontUpload.bufferPos) != fontUpload.bufferPos) {
+        if (!writeOrResume(fontUpload.file, fontUpload.buffer.get(), fontUpload.bufferPos,
+                           wsUploadInProgress || this->upload.file.isOpen(), "FONT", nullptr, nullptr)) {
           LOG_ERR("WEB", "Font upload write failed: %s", fontUpload.filePath.c_str());
           fontUpload.valid = false;
         }
         fontUpload.bytesWritten += fontUpload.bufferPos;
         fontUpload.bufferPos = 0;
       }
-      if (fontUpload.file.isOpen()) {
-        fontUpload.file.close();
+      if (fontUpload.file.isOpen() && !fontUpload.file.close()) {
+        LOG_ERR("WEB", "Font upload close failed: %s", fontUpload.filePath.c_str());
+        fontUpload.valid = false;
       }
       fontUpload.bufferPos = 0;
       fontUpload.buffer.reset();
